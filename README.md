@@ -25,6 +25,7 @@
    - 3.4 [RemoteAdmin](#34-remoteadmin)
    - 3.5 [RemoteVaultHop](#35-remotevaulthop)
    - 3.6 [RemoteVaultDeposit](#36-remotevaultdeposit)
+   - 3.7 [Hub Actions & MintRedeemModule (2.1.0)](#37-hub-actions--mintredeemmodule-210)
 4. [Message Encoding & Codec](#4-message-encoding--codec)
 5. [Fee Structure](#5-fee-structure)
 6. [Security Model](#6-security-model)
@@ -37,6 +38,7 @@
    - 7.6 [Cross-Chain Vault Redeem](#76-cross-chain-vault-redeem)
    - 7.7 [Remote Admin Call](#77-remote-admin-call)
    - 7.8 [Implementing IHopComposer](#78-implementing-ihopcomposer)
+   - 7.11 [frxUSD ⇄ sfrxUSD in One Call (Mint/Redeem Action)](#711-frxusd--sfrxusd-in-one-call-mintredeem-action)
 8. [Deployed Addresses](#8-deployed-addresses)
 9. [Integration Checklist](#9-integration-checklist)
 
@@ -954,6 +956,54 @@ function quote(uint256 amount) public view returns (uint256 fee)
 
 ---
 
+### 3.7 Hub Actions & MintRedeemModule (2.1.0)
+
+Hop 2.1.0 lets the Fraxtal hub execute a **tagged action** on the tokens it receives before routing them. The tag
+travels in `HopMessage.data`; the only action today is `HopActions.MINT_REDEEM` (`0xd71e9971`,
+`bytes4(keccak256("frax.hop.action.mintRedeem.v1"))`), which converts frxUSD ⇄ sfrxUSD through the Fraxtal
+mint-redeemer and then forwards the **output** OFT to `recipient` on `dstEid` as a plain send, with `data` cleared.
+The tag may carry a minimum output (`HopActions.encodeMintRedeem(minAmountOut)`); when the conversion cannot meet it,
+or fails for another reason, the hub forwards the **input** OFT unconverted instead of holding the funds.
+
+```
+spoke A ──sendOFT(frxUSD, dstEid, recipient, amount, 0, 0xd71e9971, refundTo)──► Fraxtal hub
+                                                                                   │ lzCompose
+                                                                                   │ _applyAction → MintRedeemModule.convert
+                                                                                   │   deposit(frxUSD) → sfrxUSD minted to the hub
+                                                                                   │ data = "" , plain send of sfrxUSD
+                                                                                   ▼
+                                                                          recipient on dstEid (any chain, or Fraxtal)
+```
+
+| Piece | Where | Role |
+|---|---|---|
+| `HopActions` | library, shared | tag constant, `isMintRedeem(bytes)`, `minAmountOut(bytes)`, `encodeMintRedeem(uint256)`, the 1,500,000 hub compose budget spokes book for tagged sends, the 600,000 gas floor the hub needs before converting |
+| `FraxtalHopV201._applyAction` | hub | runs in `lzCompose` and in Fraxtal-originated `sendOFT`; clears `data` and `dstGas`, then converts. In `lzCompose` the conversion runs through `executeAction` under try/catch, so a failure rolls back and the input OFT is forwarded unconverted (`ActionSkipped`) |
+| `FraxtalHopV201.executeAction` | hub, callable only by the hub itself (`NotSelf`) | approves the module, calls `convert`, verifies the output by balance and `approvedOft`, enforces `minAmountOut` (`ActionOutputTooLow`) |
+| `FraxtalHopV201.setActionModule` | hub, `DEFAULT_ADMIN_ROLE` | points the hub at the module; zero disables every action (`ActionUnavailable`) |
+| `MintRedeemModule` | Fraxtal, upgradeable behind the hub's ProxyAdmin | `convert(action, oftIn, amountIn)`: pulls from the hub, `deposit`/`redeem` on the mint-redeemer with the hub as receiver; `onlyHub`, pausable (`paused()` is part of `IHopActionModule`), holds nothing between calls |
+
+Rules worth knowing:
+
+- A tagged payload is the bare 4-byte tag (no minimum) or the tag followed by a 32-byte `minAmountOut` (36 bytes). Any other `data` is composer payload and reaches `IHopComposer.hopCompose` on the destination as before.
+- `minAmountOut` is in the output token's local decimals and is compared with the converted amount before dust removal, so a cross-chain delivery can land up to `decimalConversionRate - 1` wei below it.
+- `dstEid == srcEid` with the tag is a **round trip** through Fraxtal (priced with `quoteHop(srcEid, 0, "")`), not the free local transfer that untagged same-chain sends get.
+- Spokes reject a tagged send or quote whose amount is zero after dust removal (`ZeroActionAmount`), before pulling any tokens.
+- What happens when the action fails depends on where the send started:
+
+  | Failure | Composed message (`lzCompose`) | Fraxtal-originated `sendOFT` |
+  |---|---|---|
+  | module unset or paused | reverts `ActionUnavailable`; LayerZero keeps the compose replayable until the admin restores the module | reverts |
+  | unsupported OFT, zero amount, output below `minAmountOut`, mint-redeemer revert, bad module output | input OFT forwarded unconverted as a plain send; `ActionSkipped` records the revert reason | reverts |
+  | less than 600,000 gas left when the conversion would start | reverts `ActionOutOfGas` (retryable) | n/a |
+
+  Anyone can execute a queued compose and choose its gas, so without the gas floor a caller could starve the
+  conversion on purpose and force an unconverted delivery. An honest executor reaches the conversion with about
+  1.35M of the 1.5M a 2.1.0 spoke books; the conversion itself costs about 265k.
+- The hub refuses a zero recipient in `lzCompose` (reverts, retryable).
+- Untrusted composers may use the tag too; as for any untrusted route, the second leg must be funded with compose value.
+- Both the spoke's and the hub's `quote` price the hub leg on what actually leaves Fraxtal: the output OFT as a plain send, with no compose gas. A `dstGas` passed with the tag is ignored.
+
 ## 4. Message Encoding & Codec
 
 All composed messages use LayerZero's `OFTComposeMsgCodec`. The full wire format is:
@@ -986,6 +1036,12 @@ This ensures each (token, source chain, message sequence, sender) combination is
 
 ---
 
+### Action tags in `data` (2.1.0)
+
+`data` is opaque to the codec. The hub recognises `bytes4(data) == 0xd71e9971` with `data.length` of exactly 4
+(no minimum) or 36 (`abi.encodePacked(tag, uint256 minAmountOut)`) as the mint/redeem action (see 3.7). Composer
+payloads are ABI-encoded and therefore a non-zero multiple of 32 bytes, so neither length can collide with one.
+
 ## 5. Fee Structure
 
 ### Fee Components
@@ -1009,6 +1065,8 @@ Hop service fee (for remote→remote only, charged on Fraxtal leg):
 | Fraxtal → Remote | LZ fee only (`hopFeeOnFraxtal = 0` when `localEid == FRAXTAL_EID`) |
 | Remote → Fraxtal | LZ fee only (Fraxtal is the destination, one leg only) |
 | Remote A → Remote B | LZ(A→Fraxtal) + `quoteHop(B)` including service fee |
+| Remote A → Remote B, mint/redeem tag | LZ(A→Fraxtal, 1.5M hub compose gas) + `quoteHop(B, 0, "")`; the hub clears the tag, so its leg is priced as a plain send. `B == A` is allowed and priced the same way |
+| Remote → Fraxtal, mint/redeem tag | LZ(A→Fraxtal, 1.5M hub compose gas) only; the output is delivered locally on Fraxtal |
 
 ### Service Fee (`hopFee`)
 
@@ -1095,14 +1153,20 @@ All amounts are floored to `decimalConversionRate` multiples before sending. Thi
 
 ### 6.6 Fee Refunds
 
-`sendOFT` and vault functions refund overpaid native tokens:
+`sendOFT` and vault functions refund overpaid native tokens. Since 2.1.0 the seven-argument `sendOFT` names the
+refund address; the four- and six-argument forms refund `msg.sender` as before:
 
 ```solidity
 if (msg.value > sendFee) {
-    (bool success,) = payable(msg.sender).call{value: msg.value - sendFee}("");
+    (bool success,) = payable(refundTo).call{value: msg.value - sendFee}("");
     if (!success) revert RefundFailed();
 }
 ```
+
+`refundTo` must be non-zero (`ZeroRefundAddress`) and able to receive native value, otherwise the whole send reverts
+and the caller keeps their tokens. On Tempo the refund is the unspent part of a padded TIP20 fee pull, returned to
+the same `refundTo`. A contract acting for a user (a composer's proxy, a router) passes the user as both
+`recipient` and `refundTo`, so neither the tokens nor the unspent fee land on the proxy.
 
 ### 6.7 Pending Composes and Admin Changes
 
@@ -1571,6 +1635,32 @@ console.log(`Bridge + compose fee: ${ethers.formatEther(feeWithCompose)} ETH`);
 
 ---
 
+### 7.11 frxUSD ⇄ sfrxUSD in One Call (Mint/Redeem Action)
+
+Convert frxUSD on chain A into sfrxUSD delivered to `user` on chain B (B may be A, or Fraxtal), with the unspent
+fee returned to `user` rather than to the calling contract. Requires both the hub and the spoke on chain A at 2.1.0;
+gate on `version()` of both before sending the tag.
+
+```solidity
+bytes32 to = bytes32(uint256(uint160(user)));
+// Accept at most 0.5% below the current redeemer price; the hub delivers frxUSD unconverted below that.
+// sfrxUsdPricePerShare: pricePerShare() of the Fraxtal mint-redeemer 0xBFc4…6B55, read off-chain or from your oracle.
+uint256 minShares = (amount * 1e18 / sfrxUsdPricePerShare) * 995 / 1000;
+bytes memory data = HopActions.encodeMintRedeem(minShares); // or hex"d71e9971" for no minimum
+
+IERC20(IOFT(frxUsdOft).token()).approve(hop, amount);
+uint256 fee = IHopV201(hop).quote(frxUsdOft, dstEid, to, amount, 0, data);
+IHopV201(hop).sendOFT{ value: fee }(frxUsdOft, dstEid, to, amount, 0, data, user);
+```
+
+- `user` receives either sfrxUSD or, if the conversion could not run (minimum missed, redeemer error, wrong OFT), the
+  original frxUSD on `dstEid`. Watch for `ActionApplied` or `ActionSkipped` on the hub to tell which.
+- Quote and send in the same transaction and there is nothing to refund; a padded `msg.value` is returned to `refundTo`.
+- sfrxUSD → frxUSD is the same call with `sfrxUsdOft`; the minimum is then in frxUSD.
+- Do not send the tag through a spoke still on 2.0.x. A same-chain tagged send there is a local transfer that calls
+  `hopCompose` on the recipient (reverts for an EOA; a contract with a permissive fallback receives unconverted
+  frxUSD). A cross-chain one books only 1M hub compose gas, overpays the hub leg, and skips the zero-amount check.
+
 ## 8. Deployed Addresses
 
 ### HopV2 Contracts
@@ -1651,6 +1741,17 @@ should move to the address above.
 - [ ] Validate `msg.sender == localHopAddress` inside `hopCompose`
 - [ ] Set `dstGas` high enough to cover your `hopCompose` logic (minimum `400_000`)
 - [ ] Test with `_data.length == 0` (no compose) and `_data.length > 0` paths
+
+### For the Mint/Redeem Action (2.1.0)
+
+- [ ] Hub `version()` is `2.1.0` and `actionModule() != address(0)`; never send the tag to an older hub
+- [ ] The spoke you call is also `2.1.0`; never send the tag through a 2.0.x spoke
+- [ ] `data` is `HopActions.encodeMintRedeem(minAmountOut)` (36 bytes) or the bare `hex"d71e9971"`; `dstGas` is `0`
+- [ ] `amount` is at least `decimalConversionRate` (`1e12` for frxUSD/sfrxUSD), or the spoke reverts `ZeroActionAmount`
+- [ ] `oft` is the frxUSD or sfrxUSD OFT on your chain; anything else is forwarded unconverted (`ActionSkipped`)
+- [ ] Handle both outcomes: the recipient gets the output OFT, or the input OFT back if the conversion was skipped
+- [ ] Pass the user as `recipient` and, on 2.1.0 spokes, as `refundTo`
+- [ ] Quote with the same six arguments you send with; same-chain destinations are a paid round trip, not a local transfer
 
 ### For Vault Integration
 
