@@ -106,6 +106,7 @@ contract FraxtalHopV201 is HopV201, IOAppComposer, IFraxtalHopV201 {
         bytes memory _data
     ) public view override returns (uint256) {
         if (HopActions.isMintRedeem(_data)) {
+            HopActions.checkAmount(_data, removeDust(_oft, _amount));
             address module = actionModule();
             if (module == address(0)) revert ActionUnavailable();
             _oft = IHopActionModule(module).outputOft(HopActions.MINT_REDEEM, _oft);
@@ -162,7 +163,8 @@ contract FraxtalHopV201 is HopV201, IOAppComposer, IFraxtalHopV201 {
         if (address(uint160(uint256(hopMessage.recipient))) == address(0)) revert ZeroRecipient();
 
         // Execute a tagged action (frxUSD <-> sfrxUSD) before routing; the result is forwarded as a plain send.
-        (_oft, amountLD, hopMessage) = _applyAction(_oft, amountLD, hopMessage);
+        // The tokens are already on the hub, so a conversion that cannot succeed delivers them unconverted.
+        (_oft, amountLD, hopMessage) = _applyAction(_oft, amountLD, hopMessage, true);
 
         if (hopMessage.dstEid == FRAXTAL_EID) {
             _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage });
@@ -179,50 +181,126 @@ contract FraxtalHopV201 is HopV201, IOAppComposer, IFraxtalHopV201 {
 
     // internal methods
 
-    /// @dev Fraxtal-originated sends get the same action hook as composed ones.
+    /// @dev Fraxtal-originated sends get the same action hook as composed ones. The caller is present, so any
+    ///      failure reverts the send instead of delivering unconverted.
     function _beforeRoute(
         address _oft,
         uint256 _amountLD,
         HopMessage memory _hopMessage
     ) internal override returns (address, uint256, HopMessage memory) {
-        return _applyAction(_oft, _amountLD, _hopMessage);
+        return _applyAction(_oft, _amountLD, _hopMessage, false);
+    }
+
+    /// @notice Runs one tagged conversion. External only so the compose path can run it under try/catch and roll
+    ///         back every effect of a failed conversion; only the hub itself may call it.
+    function executeAction(
+        address _oft,
+        uint256 _amountLD,
+        uint256 _minAmountOut
+    ) external returns (address oftOut, uint256 amountOut) {
+        if (msg.sender != address(this)) revert NotSelf();
+        return _convert(_oft, _amountLD, _minAmountOut);
     }
 
     /// @dev If `data` carries a known action tag, convert through the action module and clear the tag so the
-    ///      final leg is a plain OFT send that any recipient, EOA included, can receive. The module's answer is
-    ///      trusted only after the hub sees the output on its own balance and the output OFT is approved.
-    ///      Anything that fails here reverts the whole compose, which LayerZero keeps replayable.
+    ///      final leg is a plain OFT send that any recipient, EOA included, can receive.
+    ///      With `_deliverOnFailure` (the compose path, where the tokens already sit on the hub) a conversion that
+    ///      fails for any reason other than an unset or paused module forwards the input OFT unconverted, so a
+    ///      tag on an unsupported OFT, an empty amount, a short output or a redeemer error cannot strand funds.
+    ///      An unset or paused module reverts instead: both are admin states, and LayerZero keeps the compose
+    ///      replayable until the admin restores the module.
     function _applyAction(
         address _oft,
         uint256 _amountLD,
-        HopMessage memory _hopMessage
+        HopMessage memory _hopMessage,
+        bool _deliverOnFailure
     ) internal returns (address, uint256, HopMessage memory) {
         if (!HopActions.isMintRedeem(_hopMessage.data)) return (_oft, _amountLD, _hopMessage);
 
-        address module = actionModule();
-        if (module == address(0)) revert ActionUnavailable();
+        uint256 minOut = HopActions.minAmountOut(_hopMessage.data);
+        _hopMessage.data = "";
+        _hopMessage.dstGas = 0;
 
-        address oftOut = IHopActionModule(module).outputOft(HopActions.MINT_REDEEM, _oft);
-        if (!approvedOft(oftOut)) revert InvalidOFT();
-        uint256 balanceBefore = IERC20(IOFT(oftOut).token()).balanceOf(address(this));
-
-        SafeERC20.forceApprove(IERC20(IOFT(_oft).token()), module, _amountLD);
-        (address convertedOft, uint256 amountOut) = IHopActionModule(module).convert(
-            HopActions.MINT_REDEEM,
-            _oft,
-            _amountLD
-        );
-        if (
-            convertedOft != oftOut || IERC20(IOFT(oftOut).token()).balanceOf(address(this)) < balanceBefore + amountOut
-        ) {
-            revert ActionOutputMismatch();
+        address oftOut;
+        uint256 amountOut;
+        if (_deliverOnFailure) {
+            bool ok;
+            (ok, oftOut, amountOut) = _tryConvert(_oft, _amountLD, minOut, _hopMessage);
+            if (!ok) return (_oft, _amountLD, _hopMessage);
+        } else {
+            (oftOut, amountOut) = _convert(_oft, _amountLD, minOut);
         }
 
         _emitActionApplied(_oft, oftOut, _amountLD, amountOut, _hopMessage);
-
-        _hopMessage.data = "";
-        _hopMessage.dstGas = 0;
         return (oftOut, amountOut, _hopMessage);
+    }
+
+    /// @dev Converts through `executeAction` so a failure rolls back the approval, the pull and the conversion.
+    function _tryConvert(
+        address _oft,
+        uint256 _amountLD,
+        uint256 _minAmountOut,
+        HopMessage memory _hopMessage
+    ) internal returns (bool ok, address oftOut, uint256 amountOut) {
+        address module = actionModule();
+        if (module == address(0) || IHopActionModule(module).paused()) revert ActionUnavailable();
+
+        // Anyone can execute a queued compose and pick its gas. A conversion starved of gas must not count as a
+        // failed one, or a caller could force unconverted delivery, so below the floor revert (retryable) instead.
+        // A gasleft() check after the call cannot tell: every frame of a nested out-of-gas keeps 1/64 of its gas.
+        if (gasleft() < HopActions.HUB_ACTION_MIN_GAS) revert ActionOutOfGas();
+
+        try this.executeAction(_oft, _amountLD, _minAmountOut) returns (address o, uint256 a) {
+            return (true, o, a);
+        } catch (bytes memory reason) {
+            _emitActionSkipped(_oft, _amountLD, _minAmountOut, _hopMessage, reason);
+            return (false, address(0), 0);
+        }
+    }
+
+    /// @dev The conversion itself. The module's answer is trusted only after the hub sees the output on its own
+    ///      balance and the output OFT is approved. `_minAmountOut` is checked against the converted amount,
+    ///      before the dust removal of a cross-chain send.
+    function _convert(
+        address _oft,
+        uint256 _amountLD,
+        uint256 _minAmountOut
+    ) internal returns (address oftOut, uint256 amountOut) {
+        address module = actionModule();
+        if (module == address(0)) revert ActionUnavailable();
+
+        oftOut = IHopActionModule(module).outputOft(HopActions.MINT_REDEEM, _oft);
+        if (!approvedOft(oftOut)) revert InvalidOFT();
+        IERC20 tokenOut = IERC20(IOFT(oftOut).token());
+        uint256 balanceBefore = tokenOut.balanceOf(address(this));
+
+        SafeERC20.forceApprove(IERC20(IOFT(_oft).token()), module, _amountLD);
+        address convertedOft;
+        (convertedOft, amountOut) = IHopActionModule(module).convert(HopActions.MINT_REDEEM, _oft, _amountLD);
+        if (convertedOft != oftOut || tokenOut.balanceOf(address(this)) < balanceBefore + amountOut) {
+            revert ActionOutputMismatch();
+        }
+        if (amountOut < _minAmountOut) revert ActionOutputTooLow(amountOut, _minAmountOut);
+    }
+
+    /// @dev Split out to keep `_tryConvert` within the stack limit of non-via-IR builds.
+    function _emitActionSkipped(
+        address _oft,
+        uint256 _amountLD,
+        uint256 _minAmountOut,
+        HopMessage memory _hopMessage,
+        bytes memory _reason
+    ) internal {
+        emit ActionSkipped(
+            HopActions.MINT_REDEEM,
+            _oft,
+            _amountLD,
+            _minAmountOut,
+            _hopMessage.srcEid,
+            _hopMessage.dstEid,
+            _hopMessage.recipient,
+            _reason
+        );
     }
 
     /// @dev Split out to keep `_applyAction` within the stack limit of non-via-IR builds.

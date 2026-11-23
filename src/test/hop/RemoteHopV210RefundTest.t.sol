@@ -141,7 +141,7 @@ contract RemoteHopV210RefundTest is Test {
         uint256 roundTrip = remoteHop.quote(frxUSD, ARBITRUM_EID, userB32, 1e18, 0, TAG);
         uint256 oneLeg = remoteHop.quote(frxUSD, FRAXTAL_EID, userB32, 1e18, 0, TAG);
         assertGt(roundTrip, oneLeg, "return leg priced in via quoteHop(own eid)");
-        assertEq(roundTrip - oneLeg, remoteHop.quoteHop(ARBITRUM_EID, 0, TAG));
+        assertEq(roundTrip - oneLeg, remoteHop.quoteHop(ARBITRUM_EID, 0, ""), "return leg is a plain send");
     }
 
     function test_SendOFT_Tag_SameChain_GoesThroughFraxtal() public {
@@ -156,7 +156,7 @@ contract RemoteHopV210RefundTest is Test {
         assertEq(IERC20(frxUSD).balanceOf(address(this)), 99e18);
         assertEq(
             address(remoteHop).balance - hopNativeBefore,
-            remoteHop.quoteHop(ARBITRUM_EID, 0, TAG),
+            remoteHop.quoteHop(ARBITRUM_EID, 0, ""),
             "return-leg fee retained on the spoke"
         );
     }
@@ -171,6 +171,39 @@ contract RemoteHopV210RefundTest is Test {
         uint256 hopNativeBefore = address(remoteHop).balance;
         remoteHop.sendOFT{ value: fee + 0.1 ether }(frxUSD, ETHEREUM_EID, userB32, 1e18, 0, TAG, refundTo);
         assertEq(refundTo.balance, 0.1 ether);
-        assertEq(address(remoteHop).balance - hopNativeBefore, remoteHop.quoteHop(ETHEREUM_EID, 0, TAG));
+        assertEq(address(remoteHop).balance - hopNativeBefore, remoteHop.quoteHop(ETHEREUM_EID, 0, ""));
+    }
+
+    function test_Quote_Tag_HubLeg_NoComposeGas() public view {
+        // the hub clears the tag, so its leg is a plain send; pricing it as a compose would book 400k unused gas
+        uint256 tagged = remoteHop.quote(frxUSD, ETHEREUM_EID, userB32, 1e18, 0, TAG);
+        uint256 toHubOnly = remoteHop.quote(frxUSD, FRAXTAL_EID, userB32, 1e18, 0, TAG);
+        assertEq(tagged - toHubOnly, remoteHop.quoteHop(ETHEREUM_EID, 0, ""));
+        assertLt(remoteHop.quoteHop(ETHEREUM_EID, 0, ""), remoteHop.quoteHop(ETHEREUM_EID, 0, TAG));
+        // a caller-supplied dstGas is ignored for the same reason
+        assertEq(remoteHop.quote(frxUSD, ETHEREUM_EID, userB32, 1e18, 2_000_000, TAG), tagged);
+    }
+
+    function test_Quote_Tag_WithMinOut_SameHubLeg() public view {
+        // the minimum adds 32 bytes to the spoke -> hub message only; the hub leg is the same plain send
+        bytes memory withMin = HopActions.encodeMintRedeem(1e18);
+        uint256 toEth = remoteHop.quote(frxUSD, ETHEREUM_EID, userB32, 1e18, 0, withMin);
+        uint256 toHub = remoteHop.quote(frxUSD, FRAXTAL_EID, userB32, 1e18, 0, withMin);
+        assertEq(toEth - toHub, remoteHop.quoteHop(ETHEREUM_EID, 0, ""));
+    }
+
+    function test_SendOFT_Tag_ZeroAmount_Reverts() public {
+        // below the 1e12 conversion rate: nothing would reach the hub, but the full fee would be charged
+        vm.expectRevert(HopActions.ZeroActionAmount.selector);
+        remoteHop.sendOFT{ value: 1 ether }(frxUSD, ETHEREUM_EID, userB32, 1e11, 0, TAG, refundTo);
+        vm.expectRevert(HopActions.ZeroActionAmount.selector);
+        remoteHop.quote(frxUSD, ETHEREUM_EID, userB32, 1e11, 0, TAG);
+        assertEq(IERC20(frxUSD).balanceOf(address(this)), 100e18, "nothing pulled");
+    }
+
+    function test_SendOFT_Untagged_ZeroAmount_Unchanged() public {
+        // plain sends keep their old behaviour
+        uint256 fee = remoteHop.quote(frxUSD, FRAXTAL_EID, userB32, 1e11, 0, "");
+        remoteHop.sendOFT{ value: fee }(frxUSD, FRAXTAL_EID, userB32, 1e11, 0, "", refundTo);
     }
 }

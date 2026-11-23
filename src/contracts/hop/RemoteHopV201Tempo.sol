@@ -176,6 +176,7 @@ contract RemoteHopV201Tempo is HopV201Tempo, TempoGasTokenBase, IOAppComposer {
 
         // Transfer the OFT token to the hop. Clean off dust for the sender that would otherwise be lost through LZ.
         _amountLD = removeDust(_oft, _amountLD);
+        HopActions.checkAmount(_data, _amountLD);
         if (_amountLD > 0) ITIP20(IOFT(_oft).token()).transferFrom(msg.sender, address(this), _amountLD);
 
         if (_dstEid == $.localEid && !HopActions.isMintRedeem(_data)) {
@@ -230,6 +231,7 @@ contract RemoteHopV201Tempo is HopV201Tempo, TempoGasTokenBase, IOAppComposer {
         if (address(uint160(uint256(_recipient))) == address(0)) revert ZeroRecipient();
         uint32 localEid_ = localEid();
         if (_dstEid == localEid_ && !HopActions.isMintRedeem(_data)) return 0;
+        HopActions.checkAmount(_data, removeDust(_oft, _amount));
 
         HopMessage memory hopMessage = HopMessage({
             srcEid: localEid_,
@@ -245,11 +247,7 @@ contract RemoteHopV201Tempo is HopV201Tempo, TempoGasTokenBase, IOAppComposer {
             _hopMessage: hopMessage
         });
         MessagingFee memory fee = IOFT(_oft).quoteSend(sendParam, false);
-        uint256 hopFeeOnFraxtal = (_dstEid == FRAXTAL_EID || localEid_ == FRAXTAL_EID)
-            ? 0
-            : quoteHop(_dstEid, _dstGas, _data);
-
-        return fee.nativeFee + hopFeeOnFraxtal;
+        return fee.nativeFee + _quoteHubLeg(_dstEid, _dstGas, _data);
     }
 
     /// @dev HopV201Tempo's hook. Only the Tempo `sendOFT` reaches the spoke path and it calls
@@ -277,8 +275,6 @@ contract RemoteHopV201Tempo is HopV201Tempo, TempoGasTokenBase, IOAppComposer {
         uint256 _maxFeeTokenAmount,
         address _refundTo
     ) internal returns (uint256) {
-        HopV2Storage storage $ = _getHopV2Storage();
-
         // Generate sendParam (always targets Fraxtal hub)
         SendParam memory sendParam = _generateSendParam({ _amountLD: _amountLD, _hopMessage: _hopMessage });
 
@@ -288,9 +284,7 @@ contract RemoteHopV201Tempo is HopV201Tempo, TempoGasTokenBase, IOAppComposer {
 
         // Account for hop fee if multi-hop (Tempo → Fraxtal → final dest).
         // When dstEid == FRAXTAL_EID the message lands directly on hub; no second hop needed.
-        uint256 hopFeeOnFraxtal = (_hopMessage.dstEid == FRAXTAL_EID || $.localEid == FRAXTAL_EID)
-            ? 0
-            : quoteHop(_hopMessage.dstEid, _hopMessage.dstGas, _hopMessage.data);
+        uint256 hopFeeOnFraxtal = _quoteHubLeg(_hopMessage.dstEid, _hopMessage.dstGas, _hopMessage.data);
 
         // Collect the total fee once, then bind the contract to the resulting payment token so the
         // downstream OFT `_payNative()` path can consume it without performing a second swap.

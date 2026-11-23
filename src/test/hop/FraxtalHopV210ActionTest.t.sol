@@ -30,6 +30,10 @@ contract LyingModuleMock is IHopActionModule {
     function convert(bytes4, address, uint256 _amountIn) external view returns (address, uint256) {
         return (OUT, _amountIn * 1000);
     }
+
+    function paused() external pure returns (bool) {
+        return false;
+    }
 }
 
 /// @notice Hop 2.1.0 on the LIVE Fraxtal hub proxy: upgrade in place, bolt on the mint/redeem module, and run the
@@ -223,6 +227,48 @@ contract FraxtalHopV210ActionTest is Test {
         }
     }
 
+    struct SkipLog {
+        bool found;
+        address oft;
+        uint256 amount;
+        uint256 minAmountOut;
+        bytes reason;
+    }
+
+    function _findActionSkipped(Vm.Log[] memory logs) internal pure returns (SkipLog memory k) {
+        bytes32 sig = keccak256("ActionSkipped(bytes4,address,uint256,uint256,uint32,uint32,bytes32,bytes)");
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics[0] == sig && logs[i].emitter == HUB) {
+                k.found = true;
+                k.oft = address(uint160(uint256(logs[i].topics[2])));
+                (k.amount, k.minAmountOut, , , , k.reason) = abi.decode(
+                    logs[i].data,
+                    (uint256, uint256, uint32, uint32, bytes32, bytes)
+                );
+                return k;
+            }
+        }
+    }
+
+    /// @dev The compose went through, nothing was converted and the input OFT left the hub as a plain send.
+    function _assertDeliveredUnconverted(
+        Vm.Log[] memory logs,
+        address oftIn,
+        uint256 amount,
+        bytes4 reasonSelector
+    ) internal pure {
+        assertFalse(_findActionApplied(logs).found, "no conversion");
+        SkipLog memory k = _findActionSkipped(logs);
+        assertTrue(k.found, "ActionSkipped emitted");
+        assertEq(k.oft, oftIn);
+        assertEq(k.amount, amount);
+        assertEq(bytes4(k.reason), reasonSelector, "revert reason recorded");
+        HopLog memory h = _findHop(logs);
+        assertTrue(h.found, "forwarded");
+        assertEq(h.oft, oftIn, "input OFT forwarded unconverted");
+        assertEq(h.amount, amount);
+    }
+
     function _findHop(Vm.Log[] memory logs) internal pure returns (HopLog memory h) {
         bytes32 sig = keccak256("Hop(address,uint32,uint32,bytes32,uint256)");
         for (uint256 i = 0; i < logs.length; i++) {
@@ -378,7 +424,55 @@ contract FraxtalHopV210ActionTest is Test {
         // a 4-byte non-tag or a 32-byte payload that happens to start with the tag is composer data, not an action
         assertFalse(HopActions.isMintRedeem(hex"d71e9972"));
         assertFalse(HopActions.isMintRedeem(abi.encode(bytes4(TAG))));
+        assertFalse(HopActions.isMintRedeem(abi.encode(bytes4(TAG), uint256(1))), "64 bytes is composer data");
+        assertFalse(HopActions.isMintRedeem(abi.encodePacked(bytes4(0xd71e9972), uint256(1))));
         assertTrue(HopActions.isMintRedeem(TAG));
+        assertTrue(HopActions.isMintRedeem(HopActions.encodeMintRedeem(1)));
+    }
+
+    function test_MinAmountOut_Encoding() public pure {
+        assertEq(HopActions.minAmountOut(TAG), 0, "bare tag has no minimum");
+        assertEq(HopActions.minAmountOut(HopActions.encodeMintRedeem(123e18)), 123e18);
+        assertEq(HopActions.encodeMintRedeem(7).length, 36);
+        assertEq(HopActions.minAmountOut(HopActions.encodeMintRedeem(type(uint256).max)), type(uint256).max);
+    }
+
+    // ───────────────────────── compose: minimum output ─────────────────────────
+
+    function test_Compose_MinOut_Met_Converts() public {
+        uint256 expected = (1000e18 * 1e18) / _pps();
+        bytes memory data = HopActions.encodeMintRedeem((expected * 999) / 1000);
+        vm.recordLogs();
+        _compose(FRXUSD_LOCKBOX, 1000e18, _hopMessage(ARBITRUM_EID, user, data), SPOKE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        _assertAction(_findActionApplied(logs), FRXUSD_LOCKBOX, SFRXUSD_LOCKBOX, 1000e18, expected);
+        assertFalse(_findActionSkipped(logs).found);
+        assertEq(_findHop(logs).oft, SFRXUSD_LOCKBOX);
+    }
+
+    function test_Compose_MinOut_NotMet_DeliversUnconverted() public {
+        // asks for more sfrxUSD than 1000 frxUSD can mint: the hub forwards the frxUSD instead
+        uint256 hubFrxBefore = IERC20(FRXUSD).balanceOf(HUB);
+        bytes memory data = HopActions.encodeMintRedeem(1000e18);
+        vm.recordLogs();
+        _compose(FRXUSD_LOCKBOX, 1000e18, _hopMessage(ARBITRUM_EID, user, data), SPOKE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        _assertDeliveredUnconverted(
+            logs,
+            FRXUSD_LOCKBOX,
+            1000e18,
+            bytes4(keccak256("ActionOutputTooLow(uint256,uint256)"))
+        );
+        assertEq(_findActionSkipped(logs).minAmountOut, 1000e18);
+        assertEq(IERC20(FRXUSD).balanceOf(HUB), hubFrxBefore, "credited frxUSD left the hub");
+        assertEq(IERC20(FRXUSD).allowance(HUB, address(module)), 0, "approval rolled back");
+    }
+
+    function test_Compose_MinOut_NotMet_LocalDelivery() public {
+        bytes memory data = HopActions.encodeMintRedeem(type(uint256).max);
+        _compose(SFRXUSD_LOCKBOX, 50e18, _hopMessage(FRAXTAL_EID, user, data), SPOKE);
+        assertEq(IERC20(SFRXUSD).balanceOf(user), 50e18, "sfrxUSD handed over as is on Fraxtal");
+        assertEq(IERC20(FRXUSD).balanceOf(user), 0);
     }
 
     // ───────────────────────── compose: failure modes ─────────────────────────
@@ -396,39 +490,96 @@ contract FraxtalHopV210ActionTest is Test {
     }
 
     function test_Compose_Tag_ModulePaused_Reverts() public {
+        // an admin state: the compose stays retryable and converts once the module is unpaused
         vm.prank(SAFE);
         module.setPaused(true);
         _credit(FRXUSD_LOCKBOX, 1e18);
-        _composeExpectRevert(
-            FRXUSD_LOCKBOX,
-            _hopMessage(ARBITRUM_EID, user, TAG),
-            SPOKE,
-            abi.encodeWithSignature("ModulePaused()")
-        );
+        bytes memory message = _message(1e18, _hopMessage(ARBITRUM_EID, user, TAG), SPOKE);
+        vm.prank(ENDPOINT);
+        vm.expectRevert(abi.encodeWithSignature("ActionUnavailable()"));
+        hop.lzCompose(FRXUSD_LOCKBOX, bytes32(0), message, address(0), "");
+
+        vm.prank(SAFE);
+        module.setPaused(false);
+        vm.recordLogs();
+        vm.prank(ENDPOINT);
+        hop.lzCompose(FRXUSD_LOCKBOX, bytes32(0), message, address(0), "");
+        assertTrue(_findActionApplied(vm.getRecordedLogs()).found, "replay converts");
     }
 
-    function test_Compose_Tag_UnsupportedOft_Reverts() public {
+    function test_Compose_Tag_UnsupportedOft_DeliversUnconverted() public {
+        // a tag on an approved OFT the module cannot convert used to strand the funds on the hub
         vm.prank(SAFE);
         hop.setApprovedOft(FRXETH_LOCKBOX, true);
-        _composeExpectRevert(
-            FRXETH_LOCKBOX,
-            _hopMessage(ARBITRUM_EID, user, TAG),
-            SPOKE,
-            abi.encodeWithSignature("UnsupportedOFT()")
-        );
+        vm.recordLogs();
+        _compose(FRXETH_LOCKBOX, 1e18, _hopMessage(FRAXTAL_EID, user, TAG), SPOKE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertFalse(_findActionApplied(logs).found);
+        SkipLog memory k = _findActionSkipped(logs);
+        assertTrue(k.found);
+        assertEq(bytes4(k.reason), bytes4(keccak256("UnsupportedOFT()")));
+        assertEq(IERC20(IOFT(FRXETH_LOCKBOX).token()).balanceOf(user), 1e18, "frxETH handed over on Fraxtal");
     }
 
-    function test_Compose_Tag_LyingModule_Reverts() public {
+    function test_Compose_Tag_UnsupportedOft_CrossChain_DeliversUnconverted() public {
+        vm.prank(SAFE);
+        hop.setApprovedOft(FRXETH_LOCKBOX, true);
+        vm.recordLogs();
+        _compose(FRXETH_LOCKBOX, 1e18, _hopMessage(ARBITRUM_EID, user, TAG), SPOKE);
+        _assertDeliveredUnconverted(vm.getRecordedLogs(), FRXETH_LOCKBOX, 1e18, bytes4(keccak256("UnsupportedOFT()")));
+    }
+
+    function test_Compose_Tag_ZeroAmount_DeliversUnconverted() public {
+        // spokes refuse this at the source; an older spoke or another composer can still deliver it
+        vm.recordLogs();
+        _compose(FRXUSD_LOCKBOX, 0, _hopMessage(FRAXTAL_EID, user, TAG), SPOKE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertFalse(_findActionApplied(logs).found);
+        assertTrue(_findActionSkipped(logs).found, "compose completes instead of reverting forever");
+    }
+
+    function test_Compose_Tag_LyingModule_DeliversUnconverted() public {
+        // the module's claim is rolled back with everything else; the input was never consumed
         LyingModuleMock liar = new LyingModuleMock(SFRXUSD_LOCKBOX);
         vm.prank(SAFE);
         hop.setActionModule(address(liar));
-        _credit(FRXUSD_LOCKBOX, 1e18);
-        _composeExpectRevert(
+        vm.recordLogs();
+        _compose(FRXUSD_LOCKBOX, 1e18, _hopMessage(ARBITRUM_EID, user, TAG), SPOKE);
+        _assertDeliveredUnconverted(
+            vm.getRecordedLogs(),
             FRXUSD_LOCKBOX,
-            _hopMessage(ARBITRUM_EID, user, TAG),
-            SPOKE,
-            abi.encodeWithSignature("ActionOutputMismatch()")
+            1e18,
+            bytes4(keccak256("ActionOutputMismatch()"))
         );
+    }
+
+    function test_Compose_Tag_StarvedGas_NeverSkips() public {
+        // Anyone can execute a queued compose with any gas. Walk the gas up: every attempt either reverts
+        // (retryable) or converts. None may fall back to unconverted delivery because the conversion ran dry.
+        _credit(FRXUSD_LOCKBOX, 100e18);
+        bytes memory message = _message(100e18, _hopMessage(FRAXTAL_EID, user, TAG), SPOKE);
+        bytes memory call = abi.encodeCall(hop.lzCompose, (FRXUSD_LOCKBOX, bytes32(0), message, address(0), ""));
+        bool sawOutOfGas;
+        for (uint256 g = 100_000; g < 1_500_000; g += 2_000) {
+            vm.recordLogs();
+            vm.prank(ENDPOINT);
+            (bool ok, bytes memory ret) = HUB.call{ gas: g }(call);
+            Vm.Log[] memory logs = vm.getRecordedLogs();
+            if (!ok) {
+                if (ret.length >= 4 && bytes4(ret) == bytes4(keccak256("ActionOutOfGas()"))) sawOutOfGas = true;
+                continue;
+            }
+            assertFalse(_findActionSkipped(logs).found, "starved conversion must not count as a failure");
+            assertTrue(_findActionApplied(logs).found, "first success converts");
+            break;
+        }
+        assertTrue(sawOutOfGas, "the guard was exercised");
+        assertGt(IERC20(SFRXUSD).balanceOf(user), 0, "converted in the end");
+    }
+
+    function test_ExecuteAction_OnlySelf() public {
+        vm.expectRevert(abi.encodeWithSignature("NotSelf()"));
+        hop.executeAction(FRXUSD_LOCKBOX, 1e18, 0);
     }
 
     function test_Compose_ZeroRecipient_Reverts() public {
@@ -490,6 +641,22 @@ contract FraxtalHopV210ActionTest is Test {
         vm.recordLogs();
         _send(FRXUSD_LOCKBOX, FRAXTAL_EID, 100e18, TAG, 0, refundTo);
         assertEq(IERC20(SFRXUSD).balanceOf(user), _findActionApplied(vm.getRecordedLogs()).amountOut);
+    }
+
+    function test_SendOFT_Tag_FromFraxtal_MinOutNotMet_Reverts() public {
+        // the caller is present, so a short conversion reverts the send instead of delivering unconverted
+        deal(FRXUSD, address(this), 100e18);
+        IERC20(FRXUSD).approve(HUB, 100e18);
+        vm.expectPartialRevert(bytes4(keccak256("ActionOutputTooLow(uint256,uint256)")));
+        _send(FRXUSD_LOCKBOX, FRAXTAL_EID, 100e18, HopActions.encodeMintRedeem(100e18), 0, refundTo);
+        assertEq(IERC20(FRXUSD).balanceOf(address(this)), 100e18);
+    }
+
+    function test_SendOFT_Tag_ZeroAmount_Reverts() public {
+        vm.expectRevert(HopActions.ZeroActionAmount.selector);
+        _send(FRXUSD_LOCKBOX, ARBITRUM_EID, 1e11, TAG, 1 ether, refundTo);
+        vm.expectRevert(HopActions.ZeroActionAmount.selector);
+        _quote(FRXUSD_LOCKBOX, ARBITRUM_EID, 1e11, TAG);
     }
 
     function test_Quote_Tag_ModuleUnset_Reverts() public {

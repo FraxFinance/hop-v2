@@ -15,4 +15,8 @@ interface IHopActionModule {
         address _oftIn,
         uint256 _amountIn
     ) external returns (address oftOut, uint256 amountOut);
+
+    /// @notice True while the module refuses conversions. The hub keeps such messages retryable instead of
+    ///         delivering them unconverted.
+    function paused() external view returns (bool);
 }

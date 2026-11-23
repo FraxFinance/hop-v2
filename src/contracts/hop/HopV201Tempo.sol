@@ -208,6 +208,7 @@ contract HopV201Tempo is AccessControlEnumerableUpgradeable, IHopV201 {
 
         // Transfer the OFT token to the hop. Clean off dust for the sender that would otherwise be lost through LZ.
         _amountLD = removeDust(_oft, _amountLD);
+        HopActions.checkAmount(_data, _amountLD);
         if (_amountLD > 0) SafeERC20.safeTransferFrom(IERC20(IOFT(_oft).token()), msg.sender, address(this), _amountLD);
 
         uint256 sendFee;
@@ -250,6 +251,7 @@ contract HopV201Tempo is AccessControlEnumerableUpgradeable, IHopV201 {
         if (address(uint160(uint256(_recipient))) == address(0)) revert ZeroRecipient();
         uint32 localEid_ = localEid();
         if (_dstEid == localEid_ && !HopActions.isMintRedeem(_data)) return 0;
+        HopActions.checkAmount(_data, removeDust(_oft, _amount));
 
         // generate hop message
         HopMessage memory hopMessage = HopMessage({
@@ -266,10 +268,7 @@ contract HopV201Tempo is AccessControlEnumerableUpgradeable, IHopV201 {
             _hopMessage: hopMessage
         });
         MessagingFee memory fee = IOFT(_oft).quoteSend(sendParam, false);
-        uint256 hopFeeOnFraxtal = (_dstEid == FRAXTAL_EID || localEid_ == FRAXTAL_EID)
-            ? 0
-            : quoteHop(_dstEid, _dstGas, _data);
-        return fee.nativeFee + hopFeeOnFraxtal;
+        return fee.nativeFee + _quoteHubLeg(_dstEid, _dstGas, _data);
     }
 
     /// @notice Get a gas cost estimate of executing a hop on Fraxtal to a destination chain
@@ -314,6 +313,14 @@ contract HopV201Tempo is AccessControlEnumerableUpgradeable, IHopV201 {
     }
 
     // internal methods
+
+    /// @dev Fee for the hub's leg to `_dstEid`, charged on the source. Zero when the hub is the source or the
+    ///      destination. A tagged action leaves the hub as a plain send, so it is priced without compose gas.
+    function _quoteHubLeg(uint32 _dstEid, uint128 _dstGas, bytes memory _data) internal view returns (uint256) {
+        if (_dstEid == FRAXTAL_EID || localEid() == FRAXTAL_EID) return 0;
+        (_dstGas, _data) = HopActions.hubLeg(_dstGas, _data);
+        return quoteHop(_dstEid, _dstGas, _data);
+    }
 
     /// @dev Send the OFT and execute hopCompose on this chain (locally)
     function _sendLocal(address _oft, uint256 _amount, HopMessage memory _hopMessage) internal {
@@ -361,10 +368,7 @@ contract HopV201Tempo is AccessControlEnumerableUpgradeable, IHopV201 {
         IOFT(_oft).send{ value: fee.nativeFee }(sendParam, fee, address(this));
 
         // Return the total amount charged in the send. On fraxtal, this is only the native fee as there is no hop needed.
-        uint256 hopFeeOnFraxtal = (_hopMessage.dstEid == FRAXTAL_EID || localEid() == FRAXTAL_EID)
-            ? 0
-            : quoteHop(_hopMessage.dstEid, _hopMessage.dstGas, _hopMessage.data);
-        return fee.nativeFee + hopFeeOnFraxtal;
+        return fee.nativeFee + _quoteHubLeg(_hopMessage.dstEid, _hopMessage.dstGas, _hopMessage.data);
     }
 
     /// @dev Check the incoming message integrity
