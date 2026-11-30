@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.23;
 
-import { UpgradeHopV2 } from "src/script/hop/upgrade/UpgradeHopV2.sol";
+import { UpgradeHopV2, HOP_VERSION_TEMPO } from "src/script/hop/upgrade/UpgradeHopV2.sol";
 import { RemoteHopV201Tempo } from "src/contracts/hop/RemoteHopV201Tempo.sol";
 
 // ====================================================================
@@ -45,6 +45,10 @@ contract UpgradeRemoteHopV2Tempo is UpgradeHopV2 {
     }
 
     bytes32 internal constant SALT = 0x4e59b44847b379578588920ca78fbf26c0b4956c9f4ed96d14900e7523000004;
+
+    function expectedVersion() internal view override returns (string memory) {
+        return HOP_VERSION_TEMPO;
+    }
 
     function deployImplementation() internal virtual override {
         require(block.chainid == 4217, "Tempo only");
