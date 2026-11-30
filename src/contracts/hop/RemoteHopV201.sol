@@ -45,7 +45,8 @@ contract RemoteHopV201 is HopV201, IOAppComposer {
 
     function _generateSendParam(
         uint256 _amountLD,
-        HopMessage memory _hopMessage
+        HopMessage memory _hopMessage,
+        uint128 _composeValue
     ) internal view override returns (SendParam memory sendParam) {
         sendParam.dstEid = FRAXTAL_EID;
         sendParam.amountLD = _amountLD;
@@ -60,7 +61,7 @@ contract RemoteHopV201 is HopV201, IOAppComposer {
             if (_hopMessage.dstGas < 400_000) _hopMessage.dstGas = 400_000;
             uint128 fraxtalGas = 1_000_000;
             if (_hopMessage.dstGas > fraxtalGas && _hopMessage.dstEid == FRAXTAL_EID) fraxtalGas = _hopMessage.dstGas;
-            options = OptionsBuilder.addExecutorLzComposeOption(options, 0, fraxtalGas, 0);
+            options = OptionsBuilder.addExecutorLzComposeOption(options, 0, fraxtalGas, _composeValue);
             sendParam.extraOptions = options;
 
             sendParam.composeMsg = abi.encode(_hopMessage);
@@ -100,7 +101,8 @@ contract RemoteHopV201 is HopV201, IOAppComposer {
             hopMessage.sender = OFTComposeMsgCodec.composeFrom(_message);
         }
 
-        _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage });
+        // msg.value is the compose value the source requested, delivered by the executor
+        _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage, _value: msg.value });
 
         emit Hop(_oft, address(uint160(uint256(hopMessage.recipient))), amountLD);
     }

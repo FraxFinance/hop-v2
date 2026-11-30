@@ -15,9 +15,11 @@ import { SendParam, MessagingFee, IOFT } from "@fraxfinance/layerzero-v2-upgrade
 import { IOFT2 } from "src/contracts/interfaces/IOFT2.sol";
 import { IHopV201, HopMessage, FeeMultipliers } from "src/contracts/interfaces/IHopV201.sol";
 import { IHopComposer } from "src/contracts/interfaces/IHopComposer.sol";
+import { IHopComposerPayable } from "src/contracts/interfaces/IHopComposerPayable.sol";
+import { IHopComposeValue } from "src/contracts/interfaces/IHopComposeValue.sol";
 
 /// @notice HopV201 is nearly identical to HopV2 except for the recover/recoverERC20()/recoverETH and feeMultipliers functions.
-contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
+contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201, IHopComposeValue {
     uint32 internal constant FRAXTAL_EID = 30_255;
     /// @dev keccak256("PAUSER_ROLE")
     bytes32 public constant PAUSER_ROLE = 0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a;
@@ -79,6 +81,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
     error RecoverFailed();
     error LengthMismatch();
     error ComposeNotPending();
+    error ComposeValueUnsupported();
 
     modifier onlyAuthorized() {
         if (!(hasRole(DEFAULT_ADMIN_ROLE, msg.sender) || hasRole(PAUSER_ROLE, msg.sender))) {
@@ -92,7 +95,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
     }
 
     function version() external pure returns (string memory) {
-        return "2.0.2";
+        return "2.0.3";
     }
 
     function __init_HopV201(
@@ -144,7 +147,36 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
         uint256 _amountLD,
         uint128 _dstGas,
         bytes memory _data
-    ) public payable virtual {
+    ) public payable {
+        _sendOFT(_oft, _dstEid, _recipient, _amountLD, _dstGas, _data, 0);
+    }
+
+    /// @notice Send an OFT with encoded data and native value for the destination composer
+    /// @dev The value reaches the recipient as the msg.value of IHopComposerPayable.hopCompose. The executor caps the
+    ///      native amount per message (quote reverts above it). If the destination compose reverts, the executor's
+    ///      value is not kept with the message: a retry must supply it again.
+    /// @param _composeValue Native amount, in the destination chain's gas token, to deliver with the compose
+    function sendOFTWithComposeValue(
+        address _oft,
+        uint32 _dstEid,
+        bytes32 _recipient,
+        uint256 _amountLD,
+        uint128 _dstGas,
+        bytes memory _data,
+        uint128 _composeValue
+    ) external payable {
+        _sendOFT(_oft, _dstEid, _recipient, _amountLD, _dstGas, _data, _composeValue);
+    }
+
+    function _sendOFT(
+        address _oft,
+        uint32 _dstEid,
+        bytes32 _recipient,
+        uint256 _amountLD,
+        uint128 _dstGas,
+        bytes memory _data,
+        uint128 _composeValue
+    ) internal virtual {
         // Reject a recipient that truncates to the zero address: the send would be
         // accepted here and then burn or strand the tokens on the destination, where
         // only an admin could recover them. Checked on the narrowed address so a
@@ -154,6 +186,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
         HopV2Storage storage $ = _getHopV2Storage();
         if ($.paused) revert HopPaused();
         if (!$.approvedOft[_oft]) revert InvalidOFT();
+        _checkComposeValue({ _dstEid: _dstEid, _data: _data, _composeValue: _composeValue });
 
         // generate hop message
         HopMessage memory hopMessage = HopMessage({
@@ -171,14 +204,16 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
 
         uint256 sendFee;
         if (_dstEid == $.localEid) {
-            // Sending from src => src - no LZ send needed (sendFee remains 0)
-            _sendLocal({ _oft: _oft, _amount: _amountLD, _hopMessage: hopMessage });
+            // Sending from src => src - no LZ send needed, the caller pays only the compose value
+            sendFee = _composeValue;
+            _sendLocal({ _oft: _oft, _amount: _amountLD, _hopMessage: hopMessage, _value: _composeValue });
         } else {
             sendFee = _sendToDestination({
                 _oft: _oft,
                 _amountLD: _amountLD,
                 _isTrustedHopMessage: true,
-                _hopMessage: hopMessage
+                _hopMessage: hopMessage,
+                _composeValue: _composeValue
             });
         }
 
@@ -205,10 +240,24 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
         uint128 _dstGas,
         bytes memory _data
     ) public view returns (uint256) {
-        // Same recipient check as sendOFT, so the quote and the send agree on this input.
+        return quoteWithComposeValue(_oft, _dstEid, _recipient, _amount, _dstGas, _data, 0);
+    }
+
+    /// @notice quote() for sendOFTWithComposeValue(): includes the executor's charge for delivering _composeValue
+    function quoteWithComposeValue(
+        address _oft,
+        uint32 _dstEid,
+        bytes32 _recipient,
+        uint256 _amount,
+        uint128 _dstGas,
+        bytes memory _data,
+        uint128 _composeValue
+    ) public view returns (uint256) {
+        // Same recipient and value checks as sendOFT, so the quote and the send agree on these inputs.
         if (address(uint160(uint256(_recipient))) == address(0)) revert ZeroRecipient();
+        _checkComposeValue({ _dstEid: _dstEid, _data: _data, _composeValue: _composeValue });
         uint32 localEid_ = localEid();
-        if (_dstEid == localEid_) return 0;
+        if (_dstEid == localEid_) return _composeValue;
 
         // generate hop message
         HopMessage memory hopMessage = HopMessage({
@@ -222,7 +271,8 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
 
         SendParam memory sendParam = _generateSendParam({
             _amountLD: removeDust(_oft, _amount),
-            _hopMessage: hopMessage
+            _hopMessage: hopMessage,
+            _composeValue: _composeValue
         });
         MessagingFee memory fee = IOFT(_oft).quoteSend(sendParam, false);
         uint256 hopFeeOnFraxtal = (_dstEid == FRAXTAL_EID || localEid_ == FRAXTAL_EID)
@@ -275,20 +325,33 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
     // internal methods
 
     /// @dev Send the OFT and execute hopCompose on this chain (locally)
-    function _sendLocal(address _oft, uint256 _amount, HopMessage memory _hopMessage) internal {
+    /// @param _value Native value to forward with the compose. Without data there is no compose and the value stays
+    ///               on the hop, as any lzCompose value always has.
+    function _sendLocal(address _oft, uint256 _amount, HopMessage memory _hopMessage, uint256 _value) internal {
         // transfer the OFT to the recipient
         address recipient = address(uint160(uint256(_hopMessage.recipient)));
         if (_amount > 0) SafeERC20.safeTransfer(IERC20(IOFT(_oft).token()), recipient, _amount);
 
         // call the compose if there is data
         if (_hopMessage.data.length != 0) {
-            IHopComposer(recipient).hopCompose({
-                _srcEid: _hopMessage.srcEid,
-                _sender: _hopMessage.sender,
-                _oft: _oft,
-                _amount: _amount,
-                _data: _hopMessage.data
-            });
+            if (_value == 0) {
+                // Non-payable composers keep working: no value, the same call as before
+                IHopComposer(recipient).hopCompose({
+                    _srcEid: _hopMessage.srcEid,
+                    _sender: _hopMessage.sender,
+                    _oft: _oft,
+                    _amount: _amount,
+                    _data: _hopMessage.data
+                });
+            } else {
+                IHopComposerPayable(recipient).hopCompose{ value: _value }({
+                    _srcEid: _hopMessage.srcEid,
+                    _sender: _hopMessage.sender,
+                    _oft: _oft,
+                    _amount: _amount,
+                    _data: _hopMessage.data
+                });
+            }
         }
     }
 
@@ -297,12 +360,14 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
         address _oft,
         uint256 _amountLD,
         bool _isTrustedHopMessage,
-        HopMessage memory _hopMessage
+        HopMessage memory _hopMessage,
+        uint128 _composeValue
     ) internal returns (uint256) {
         // generate sendParam
         SendParam memory sendParam = _generateSendParam({
             _amountLD: removeDust(_oft, _amountLD),
-            _hopMessage: _hopMessage
+            _hopMessage: _hopMessage,
+            _composeValue: _composeValue
         });
 
         MessagingFee memory fee;
@@ -358,6 +423,18 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
             $.messageProcessed[messageHash] = true;
             emit MessageHash(_oft, srcEid, nonce, composeFrom);
             return (isTrustedHopMessage, false);
+        }
+    }
+
+    /// @dev Compose value needs a compose (data) and a destination hop that runs it directly: a local send, a remote
+    ///      chain to Fraxtal, or Fraxtal to a remote chain. A remote to remote send is composed on the Fraxtal hub,
+    ///      which pays the second leg itself, so value set at the source could not reach the destination composer.
+    function _checkComposeValue(uint32 _dstEid, bytes memory _data, uint128 _composeValue) internal view {
+        if (_composeValue == 0) return;
+        if (_data.length == 0) revert ComposeValueUnsupported();
+        uint32 localEid_ = localEid();
+        if (_dstEid != localEid_ && _dstEid != FRAXTAL_EID && localEid_ != FRAXTAL_EID) {
+            revert ComposeValueUnsupported();
         }
     }
 
@@ -554,6 +631,7 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
     // virtual functions to override
     function _generateSendParam(
         uint256 _amountLD,
-        HopMessage memory _hopMessage
+        HopMessage memory _hopMessage,
+        uint128 _composeValue
     ) internal view virtual returns (SendParam memory) {}
 }

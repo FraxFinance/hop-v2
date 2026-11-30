@@ -45,17 +45,18 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
     // receive ETH
     receive() external payable {}
 
-    function sendOFT(
+    function _sendOFT(
         address _oft,
         uint32 _dstEid,
         bytes32 _recipient,
         uint256 _amountLD,
         uint128 _dstGas,
-        bytes memory _data
-    ) public payable override {
+        bytes memory _data,
+        uint128 _composeValue
+    ) internal override {
         if (_dstEid != FRAXTAL_EID && remoteHop(_dstEid) == bytes32(0)) revert InvalidDestinationChain();
 
-        super.sendOFT(_oft, _dstEid, _recipient, _amountLD, _dstGas, _data);
+        super._sendOFT(_oft, _dstEid, _recipient, _amountLD, _dstGas, _data, _composeValue);
     }
 
     /// @notice Handles incoming composed messages from LayerZero.
@@ -99,13 +100,15 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
         if (address(uint160(uint256(hopMessage.recipient))) == address(0)) revert ZeroRecipient();
 
         if (hopMessage.dstEid == FRAXTAL_EID) {
-            _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage });
+            // msg.value is the compose value the source requested, delivered by the executor
+            _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage, _value: msg.value });
         } else {
             _sendToDestination({
                 _oft: _oft,
                 _amountLD: removeDust(_oft, amountLD),
                 _isTrustedHopMessage: isTrustedHopMessage,
-                _hopMessage: hopMessage
+                _hopMessage: hopMessage,
+                _composeValue: 0
             });
             emit Hop(_oft, hopMessage.srcEid, hopMessage.dstEid, hopMessage.recipient, amountLD);
         }
@@ -113,7 +116,8 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
 
     function _generateSendParam(
         uint256 _amountLD,
-        HopMessage memory _hopMessage
+        HopMessage memory _hopMessage,
+        uint128 _composeValue
     ) internal view override returns (SendParam memory sendParam) {
         sendParam.dstEid = _hopMessage.dstEid;
         sendParam.amountLD = _amountLD;
@@ -132,7 +136,7 @@ contract FraxtalHopV201 is HopV201, IOAppComposer {
             sendParam.to = to;
 
             bytes memory options = OptionsBuilder.newOptions();
-            options = OptionsBuilder.addExecutorLzComposeOption(options, 0, _hopMessage.dstGas, 0);
+            options = OptionsBuilder.addExecutorLzComposeOption(options, 0, _hopMessage.dstGas, _composeValue);
             sendParam.extraOptions = options;
 
             sendParam.composeMsg = abi.encode(_hopMessage);

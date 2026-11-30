@@ -7,8 +7,10 @@ import { Strings } from "@openzeppelin/contracts/utils/Strings.sol";
 import { Script, console } from "forge-std/Script.sol";
 import { SafeTx, SafeTxHelper } from "frax-std/SafeTxHelper.sol";
 
-/// @dev version() every implementation deployed by the upgrade scripts must report
-string constant HOP_VERSION = "2.0.2";
+/// @dev version() the HopV201 implementations (FraxtalHopV201, RemoteHopV201) must report
+string constant HOP_VERSION = "2.0.3";
+/// @dev version() the RemoteHopV201Tempo implementation must report; Tempo does not carry compose value yet
+string constant HOP_VERSION_TEMPO = "2.0.2";
 
 abstract contract UpgradeHopV2 is Script {
     using Strings for address;
@@ -37,6 +39,11 @@ abstract contract UpgradeHopV2 is Script {
 
     function deployImplementation() internal virtual {}
 
+    /// @dev version() the implementation this script deploys must report
+    function expectedVersion() internal view virtual returns (string memory) {
+        return HOP_VERSION;
+    }
+
     /// @dev Implementations are CREATE2-deployed under a constant salt, so the address follows from the
     ///      artifact. A contract already at that address is reused, which lets the same script generate
     ///      the batch on chains where the implementation was deployed earlier or by a replayed tx.
@@ -55,7 +62,7 @@ abstract contract UpgradeHopV2 is Script {
     function _requireImplementation(address implementation) internal view {
         require(implementation.code.length != 0, "implementation has no code");
         (bool ok, bytes memory out) = implementation.staticcall(abi.encodeWithSignature("version()"));
-        require(ok && keccak256(out) == keccak256(abi.encode(HOP_VERSION)), "unexpected implementation version");
+        require(ok && keccak256(out) == keccak256(abi.encode(expectedVersion())), "unexpected implementation version");
         console.log("implementation:", implementation);
         console.logBytes32(implementation.codehash);
     }
