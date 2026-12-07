@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.23;
 
-import { UpgradeHopV2 } from "src/script/hop/upgrade/UpgradeHopV2.sol";
+import { UpgradeRemoteHopV2Base } from "src/script/hop/upgrade/UpgradeHopV2.sol";
 import { RemoteHopV201Tempo } from "src/contracts/hop/RemoteHopV201Tempo.sol";
 
 // ====================================================================
@@ -34,7 +34,7 @@ import { RemoteHopV201Tempo } from "src/contracts/hop/RemoteHopV201Tempo.sol";
 //     --gcp --sender 0x54f9b12743a7deec0ea48721683cbebedc6e17bc \
 //     --broadcast --ffi \
 //     --verify --verifier sourcify --verifier-url https://contracts.tempo.xyz
-contract UpgradeRemoteHopV2Tempo is UpgradeHopV2 {
+contract UpgradeRemoteHopV2Tempo is UpgradeRemoteHopV2Base {
     /// @dev Tempo LZ EndpointV2Alt — same address consumed by `DeployRemoteHopV2Tempo`.
     address internal constant TEMPO_ENDPOINT = 0x20Bb7C2E2f4e5ca2B4c57060d1aE2615245dCc9C;
 
