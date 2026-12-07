@@ -6,6 +6,14 @@ import { RemoteHopV2 } from "src/contracts/hop/RemoteHopV2.sol";
 import { RemoteHopV201 } from "src/contracts/hop/RemoteHopV201.sol";
 import { Vm } from "forge-std/Vm.sol";
 
+import { RemoteAdmin } from "src/contracts/RemoteAdmin.sol";
+import { IHopV201 } from "src/contracts/interfaces/IHopV201.sol";
+import { HopConstants, HopV2Target } from "src/script/hop/HopConstants.sol";
+
+import { IERC20Metadata } from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+
+import { FraxUpgradeableProxy, ITransparentUpgradeableProxy } from "frax-std/FraxUpgradeableProxy.sol";
+
 interface IVersioned {
     function version() external view returns (string memory);
 }
@@ -18,13 +26,6 @@ function assertHopV201(address _impl) view {
         "REMOTE_HOP_V201_IMPL is not Hop 2.1.0"
     );
 }
-import { RemoteAdmin } from "src/contracts/RemoteAdmin.sol";
-import { IHopV201 } from "src/contracts/interfaces/IHopV201.sol";
-import { HopConstants, HopV2Target } from "src/script/hop/HopConstants.sol";
-
-import { IERC20Metadata } from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-
-import { FraxUpgradeableProxy, ITransparentUpgradeableProxy } from "frax-std/FraxUpgradeableProxy.sol";
 
 interface IExecutor {
     function endpoint() external view returns (address);
@@ -262,7 +263,11 @@ function deployRemoteHopV2(
     //      deploy below is for tests.
     Vm vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     address hopV201 = vm.envOr("REMOTE_HOP_V201_IMPL", address(0));
-    if (hopV201 == address(0)) hopV201 = address(new RemoteHopV201());
+    if (hopV201 == address(0)) {
+        // A fresh deploy here is a plain CREATE, so it lands at an address no other chain shares.
+        require(isTest, "set REMOTE_HOP_V201_IMPL to the CREATE2 implementation");
+        hopV201 = address(new RemoteHopV201());
+    }
     assertHopV201(hopV201);
 
     ITransparentUpgradeableProxy(address(proxy)).upgradeToAndCall(hopV201, initializeArgs);

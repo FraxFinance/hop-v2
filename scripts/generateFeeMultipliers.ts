@@ -34,6 +34,14 @@
  * dvnBps: over-collecting only leaves extra fees on the remote hop, while under-collecting
  * is paid from the Fraxtal hop's float. The treasury multiplier is left at 1x (10_000).
  *
+ * Every source also gets a row for its own eid. A send tagged with a hub action
+ * (HopActions.MINT_REDEEM) to the source chain itself goes to Fraxtal and back, and the
+ * source charges the return leg as quoteHop(localEid), so that leg needs a multiplier
+ * like any other destination.
+ *
+ * The source side is quoted with the executor options the RemoteHop has stored for each
+ * destination, falling back to quoteHop()'s default, so it matches what quoteHop() asks for.
+ *
  * Everything is read on-chain at runtime, so re-running refreshes the values.
  * Re-run whenever LZ pricing or the FRAX price moves materially (or on a schedule).
  *
@@ -101,7 +109,7 @@ interface ChainConfig {
   /** LZ default Executor (from https://metadata.layerzero-api.com/v1/metadata) */
   executor: string;
   rpcs: string[];
-  /** Executor options stored by DeployRemoteHopV2 for this destination, when non-default */
+  /** Executor options the Fraxtal leg to this destination is quoted with, when non-default */
   executorOptions?: string;
   /** dst-only chains (no EVM RemoteHop / no readable executor) are quoted as destinations only */
   dstOnly?: boolean;
@@ -326,6 +334,7 @@ const SEL_GET_ULN_CONFIG = "0x43ea4fa9"; // getUlnConfig(address,uint32)
 const SEL_DVN_GET_FEE = "0x30bb3aac"; // getFee(uint32,uint64,address,bytes)
 const SEL_HOP_DVN = "0x104db380"; // DVN()
 const SEL_HOP_NUM_DVNS = "0xb218b198"; // numDVNs()
+const SEL_HOP_EXECUTOR_OPTIONS = "0x8153924b"; // executorOptions(uint32) -> bytes
 
 const word = (v: bigint | number): string => BigInt(v).toString(16).padStart(64, "0");
 const addrWord = (a: string): string => a.toLowerCase().replace(/^0x/, "").padStart(64, "0");
@@ -367,6 +376,13 @@ function encodeGetFee(dstEid: number, sender: string, calldataSize: bigint, opti
     word(opts.length / 2) +
     padded
   );
+}
+
+/// Decode a `bytes` return value; empty string when the bytes are empty
+function decodeBytes(ret: string): string {
+  const hex = ret.replace(/^0x/, "");
+  const len = Number(BigInt("0x" + hex.slice(64, 128)));
+  return len === 0 ? "" : "0x" + hex.slice(128, 128 + len * 2);
 }
 
 function defaultOptions(lzReceiveGas: bigint): string {
@@ -501,8 +517,8 @@ async function main() {
   const sources = CHAINS.filter((c) => !c.dstOnly && c.eid !== FRAXTAL_EID).filter(
     (c) => only.length === 0 || only.includes(c.name.toLowerCase()),
   );
-  // Destinations: every live chain except Fraxtal (quoteHop is never called for dst=Fraxtal)
-  const dstsFor = (src: ChainConfig) => CHAINS.filter((c) => c.eid !== FRAXTAL_EID && c.eid !== src.eid);
+  // Destinations: every live chain except Fraxtal (quoteHop is never called for dst=Fraxtal), including
+  // the source itself, which a hub-action round trip prices with quoteHop(localEid)
   const allDsts = CHAINS.filter((c) => c.eid !== FRAXTAL_EID);
 
   // 1) Fraxtal side: executor fee (in FRAX wei) for every destination + FRAX USD price
@@ -575,13 +591,24 @@ async function main() {
   await fs.mkdir(outDir, { recursive: true });
 
   for (const src of sources) {
-    const dsts = dstsFor(src);
+    const dsts = allDsts;
     try {
+      // quoteHop() asks the executor with the options the RemoteHop stores for the destination, or its
+      // default when none are stored (e.g. for its own eid). Fall back to the config if the read fails.
+      const storedOptions = await rpcBatch(
+        src,
+        dsts.map((d) => ({ to: REMOTE_HOP_SENDER, data: SEL_HOP_EXECUTOR_OPTIONS + word(d.eid) })),
+      );
+      const srcOptions = dsts.map((d, i) => {
+        const r = storedOptions[i];
+        if (r === null) return d.executorOptions ?? options;
+        return decodeBytes(r) || options;
+      });
       const calls = [
         { to: src.executor, data: SEL_PRICE_FEED },
-        ...dsts.map((d) => ({
+        ...dsts.map((d, i) => ({
           to: src.executor,
-          data: encodeGetFee(d.eid, REMOTE_HOP_SENDER, CALLDATA_SIZE, d.executorOptions ?? options),
+          data: encodeGetFee(d.eid, REMOTE_HOP_SENDER, CALLDATA_SIZE, srcOptions[i]),
         })),
       ];
       const res = await rpcBatch(src, calls);

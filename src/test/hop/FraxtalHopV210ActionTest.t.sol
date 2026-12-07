@@ -362,7 +362,8 @@ contract FraxtalHopV210ActionTest is Test {
         assertTrue(h.found, "Hop emitted");
         assertEq(h.oft, SFRXUSD_LOCKBOX, "forwarded the output OFT");
         assertEq(h.dstEid, ARBITRUM_EID);
-        assertEq(h.amount, a.amountOut);
+        assertEq(h.amount, hop.removeDust(SFRXUSD_LOCKBOX, a.amountOut), "Hop reports the amount sent, without dust");
+        assertLt(h.amount, a.amountOut, "this conversion leaves dust");
 
         assertEq(IERC20(FRXUSD).balanceOf(HUB), hubFrxBefore, "input fully consumed");
         _assertOnlyDustLeft(SFRXUSD, SFRXUSD_LOCKBOX, hubSfrxBefore, a.amountOut);
@@ -560,7 +561,7 @@ contract FraxtalHopV210ActionTest is Test {
         bytes memory message = _message(100e18, _hopMessage(FRAXTAL_EID, user, TAG), SPOKE);
         bytes memory call = abi.encodeCall(hop.lzCompose, (FRXUSD_LOCKBOX, bytes32(0), message, address(0), ""));
         bool sawOutOfGas;
-        for (uint256 g = 100_000; g < 1_500_000; g += 2_000) {
+        for (uint256 g = 100_000; g < 1_500_000; g += 2000) {
             vm.recordLogs();
             vm.prank(ENDPOINT);
             (bool ok, bytes memory ret) = HUB.call{ gas: g }(call);
@@ -739,6 +740,15 @@ contract FraxtalHopV210ActionTest is Test {
         module.setMintRedeemer(user);
         vm.expectRevert();
         module.setOfts(FRXUSD_LOCKBOX, SFRXUSD_LOCKBOX);
+        vm.stopPrank();
+    }
+
+    function test_Module_SetOfts_RejectsZeroAndSameOft() public {
+        vm.startPrank(SAFE);
+        vm.expectRevert(MintRedeemModule.ZeroAddress.selector);
+        module.setOfts(address(0), SFRXUSD_LOCKBOX);
+        vm.expectRevert(MintRedeemModule.SameOft.selector);
+        module.setOfts(FRXUSD_LOCKBOX, FRXUSD_LOCKBOX);
         vm.stopPrank();
     }
 }

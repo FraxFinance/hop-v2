@@ -183,11 +183,12 @@ contract HopV201 is AccessControlEnumerableUpgradeable, IHopV201 {
         HopActions.checkAmount(_data, _amountLD);
         if (_amountLD > 0) SafeERC20.safeTransferFrom(IERC20(IOFT(_oft).token()), msg.sender, address(this), _amountLD);
 
-        // Report what the caller sent in; a hub-side action (identity on spokes) may change what is routed.
-        emit SendOFT(_oft, msg.sender, _dstEid, _recipient, _amountLD);
-
         // Route, then validate the msg.value against what the send actually charged
         _handleMsgValue(_route(_oft, _amountLD, hopMessage), _refundTo);
+
+        // Emitted last, as in HopV201Tempo, so every chain logs in the same order. Reports what the caller sent in;
+        // a hub-side action (identity on spokes) may change what is routed.
+        emit SendOFT(_oft, msg.sender, _dstEid, _recipient, _amountLD);
     }
 
     // Helper functions

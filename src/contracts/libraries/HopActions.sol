@@ -6,8 +6,10 @@ pragma solidity ^0.8.0;
 ///         tokens it receives (today: frxUSD <-> sfrxUSD through the Fraxtal mint-redeemer) and then
 ///         forwards the result to `recipient` on `dstEid` as a plain OFT send, with `data` cleared.
 /// @dev A tagged payload is either the bare 4-byte tag or the tag followed by a 32-byte minimum output
-///      (36 bytes). Neither length is a multiple of 32, so a tagged payload can never collide with a
-///      composer payload, which is ABI-encoded and therefore a non-zero multiple of 32 bytes long.
+///      (36 bytes). Neither length is a multiple of 32, so a composer payload built with `abi.encode`
+///      is never read as a tag. One built with `abi.encodeWithSelector` or `abi.encodePacked` can be 4
+///      or 36 bytes long, and is read as a tag when its first 4 bytes equal `MINT_REDEEM`; a composer
+///      must not start a payload of either length with that value.
 library HopActions {
     /// @dev bytes4(keccak256("frax.hop.action.mintRedeem.v1"))
     bytes4 internal constant MINT_REDEEM = 0xd71e9971;

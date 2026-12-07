@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.23;
 
+import { ERC1967Utils } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import { UpgradeHopV2 } from "src/script/hop/upgrade/UpgradeHopV2.sol";
 import { FraxtalHopV201 } from "src/contracts/hop/FraxtalHopV201.sol";
 import { MintRedeemModule } from "src/contracts/hop/MintRedeemModule.sol";
@@ -26,10 +27,17 @@ contract UpgradeFraxtalHopV2 is UpgradeHopV2 {
 
     /// @dev A module with code is not enough: it must be the mint/redeem module wired for THIS hub, with both OFTs of
     ///      its pair approved on the hub and a live mint-redeemer, or tagged sends would start reverting right after
-    ///      the upgrade. Runs against the simulated post-upgrade hub, which already exposes `approvedOft`.
+    ///      the upgrade. It must also answer to the hub's own governance: upgradeable only through the hub's
+    ///      ProxyAdmin and administered (pause, rewiring) by the Safe that owns it. Runs against the simulated
+    ///      post-upgrade hub, which already exposes `approvedOft`.
     function _assertActionModule(address _module) internal view {
         require(_module.code.length != 0, "ACTION_MODULE has no code");
+        require(
+            address(uint160(uint256(vm.load(_module, ERC1967Utils.ADMIN_SLOT)))) == proxyAdmin,
+            "ACTION_MODULE proxy admin is not the hub's ProxyAdmin"
+        );
         MintRedeemModule module = MintRedeemModule(_module);
+        require(module.hasRole(module.DEFAULT_ADMIN_ROLE(), msig), "hub Safe is not an ACTION_MODULE admin");
         require(module.hub() == hop, "ACTION_MODULE is wired for another hub");
         require(module.mintRedeemer().code.length != 0, "ACTION_MODULE mint-redeemer has no code");
         address assetOft = module.assetOft();

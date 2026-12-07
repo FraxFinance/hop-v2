@@ -169,9 +169,12 @@ contract FraxtalHopV201 is HopV201, IOAppComposer, IFraxtalHopV201 {
         if (hopMessage.dstEid == FRAXTAL_EID) {
             _sendLocal({ _oft: _oft, _amount: amountLD, _hopMessage: hopMessage });
         } else {
+            // A converted amount can carry dust below the OFT's shared decimals; it stays on the hub, so report
+            // only what is sent.
+            amountLD = removeDust(_oft, amountLD);
             _sendToDestination({
                 _oft: _oft,
-                _amountLD: removeDust(_oft, amountLD),
+                _amountLD: amountLD,
                 _isTrustedHopMessage: _isTrustedHopMessage,
                 _hopMessage: hopMessage
             });

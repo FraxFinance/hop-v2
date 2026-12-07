@@ -987,7 +987,7 @@ Rules worth knowing:
 
 - A tagged payload is the bare 4-byte tag (no minimum) or the tag followed by a 32-byte `minAmountOut` (36 bytes). Any other `data` is composer payload and reaches `IHopComposer.hopCompose` on the destination as before.
 - `minAmountOut` is in the output token's local decimals and is compared with the converted amount before dust removal, so a cross-chain delivery can land up to `decimalConversionRate - 1` wei below it.
-- `dstEid == srcEid` with the tag is a **round trip** through Fraxtal (priced with `quoteHop(srcEid, 0, "")`), not the free local transfer that untagged same-chain sends get.
+- `dstEid == srcEid` with the tag is a **round trip** through Fraxtal (priced with `quoteHop(srcEid, 0, "")`), not the free local transfer that untagged same-chain sends get. That quote uses the spoke's `feeMultipliers(srcEid)`, so each spoke needs multipliers for its own eid like for any other destination (see [2.1.0 Rollout Order](#210-rollout-order)).
 - Spokes reject a tagged send or quote whose amount is zero after dust removal (`ZeroActionAmount`), before pulling any tokens.
 - What happens when the action fails depends on where the send started:
 
@@ -1065,7 +1065,7 @@ Hop service fee (for remote→remote only, charged on Fraxtal leg):
 | Fraxtal → Remote | LZ fee only (`hopFeeOnFraxtal = 0` when `localEid == FRAXTAL_EID`) |
 | Remote → Fraxtal | LZ fee only (Fraxtal is the destination, one leg only) |
 | Remote A → Remote B | LZ(A→Fraxtal) + `quoteHop(B)` including service fee |
-| Remote A → Remote B, mint/redeem tag | LZ(A→Fraxtal, 1.5M hub compose gas) + `quoteHop(B, 0, "")`; the hub clears the tag, so its leg is priced as a plain send. `B == A` is allowed and priced the same way |
+| Remote A → Remote B, mint/redeem tag | LZ(A→Fraxtal, 1.5M hub compose gas) + `quoteHop(B, 0, "")`; the hub clears the tag, so its leg is priced as a plain send. `B == A` is allowed and priced the same way, with A's multipliers for its own eid |
 | Remote → Fraxtal, mint/redeem tag | LZ(A→Fraxtal, 1.5M hub compose gas) only; the output is delivered locally on Fraxtal |
 
 ### Service Fee (`hopFee`)
@@ -1712,6 +1712,22 @@ queue batch executes, so the generator sets `eta` to now + delay + `TIMELOCK_ETA
 the deadline for the queue; `TIMELOCK_ETA` pins an exact value, to share one eta with another batch on the same
 timelock. If the queue cannot execute by that deadline, regenerate both files with
 `forge script src/script/hop/upgrade/UpgradeRemoteHopV2.s.sol --rpc-url <ethereum rpc>` (no `--broadcast`).
+
+### 2.1.0 Rollout Order
+
+1. Run `scripts/generateFeeMultipliers.ts`. Each chain's JSON has a row for the chain's own eid, which prices the
+   return leg of a tagged same-chain send (A → Fraxtal → A).
+2. Fraxtal: deploy the module with `DeployMintRedeemModule.s.sol`, run `UpgradeFraxtalHopV2.s.sol` with
+   `ACTION_MODULE` set, and execute that batch.
+3. Each remote chain: `UpgradeRemoteHopV2.s.sol` (`UpgradeRemoteHopV2Tempo.s.sol` on Tempo). When
+   `feeMultipliers(localEid)` is unset, the batch sets it from the generator output in `out/feeMultipliers`. The
+   Ethereum batch goes through the timelock, which holds no role on the hop, so set Ethereum's own-eid multipliers
+   beforehand with `BuildSetFeeMultipliers.s.sol`.
+
+The spoke scripts refuse to write a batch until the hub reports `2.1.0` with an action module set (read through
+`FRAXTAL_RPC_URL`, default `https://rpc.frax.com`). An older hub reads the tag as compose data: it pays for a compose
+with the sender's `dstGas` out of its own float, and the destination spoke calls `hopCompose` on the recipient, which
+reverts for an EOA and leaves the tokens on that spoke.
 
 ### Tempo Fee-Inclusive Wrapper
 

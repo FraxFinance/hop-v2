@@ -66,6 +66,7 @@ contract MintRedeemModule is AccessControlEnumerableUpgradeable, IHopActionModul
     error UnsupportedOFT();
     error ZeroOutput();
     error ZeroAddress();
+    error SameOft();
 
     constructor() {
         _disableInitializers();
@@ -166,7 +167,8 @@ contract MintRedeemModule is AccessControlEnumerableUpgradeable, IHopActionModul
     }
 
     function _setOfts(address _assetOft, address _shareOft) internal {
-        if (_assetOft == address(0) || _shareOft == address(0) || _assetOft == _shareOft) revert ZeroAddress();
+        if (_assetOft == address(0) || _shareOft == address(0)) revert ZeroAddress();
+        if (_assetOft == _shareOft) revert SameOft();
         MintRedeemModuleStorage storage $ = _getMintRedeemModuleStorage();
         $.assetOft = _assetOft;
         $.shareOft = _shareOft;
