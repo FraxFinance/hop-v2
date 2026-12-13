@@ -96,7 +96,8 @@ interface ChainConfig {
   /** LZ default Executor (from https://metadata.layerzero-api.com/v1/metadata) */
   executor: string;
   rpcs: string[];
-  /** Executor options the Fraxtal leg to this destination is quoted with, when non-default */
+  /** Executor options RemoteHops store for this destination, when non-default (DeployRemoteHopV2 sets the same);
+   *  used when a source's stored options cannot be read, e.g. before its RemoteHop is deployed */
   executorOptions?: string;
   /** dst-only chains (no EVM RemoteHop / no readable executor) are quoted as destinations only */
   dstOnly?: boolean;
@@ -184,6 +185,7 @@ const CHAINS: ChainConfig[] = [
     eid: 30_183,
     executor: "0x0408804c5dcd9796f22558464e6fe5bddf16a7c7",
     rpcs: ["https://rpc.linea.build", "https://linea-rpc.publicnode.com"],
+    executorOptions: defaultOptions(30_000n),
   },
   {
     name: "Monad",
