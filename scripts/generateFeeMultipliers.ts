@@ -5,34 +5,25 @@
  * so that quoteHop() on a remote chain charges users what the FraxtalHop will actually
  * spend (in USD terms) on the Fraxtal => destination leg.
  *
- * Background: quoteHop() estimates the Fraxtal-leg executor fee by querying the LOCAL
- * chain's LZ Executor.getFee(dstEid, ...). But the fee actually paid is priced by the
- * FRAXTAL executor config for that dstEid (in FRAX). LZ's default executor on Fraxtal
- * carries route-specific floorMarginUSD values up to $3.00 (e.g. HyperEVM, Polygon, Sei,
- * Sonic, Solana) while the same destinations cost ~$0.02 from other chains, so the local
- * estimate can be off by >100x. The executor multiplier fixes this per (source, dst):
+ * Background: quoteHop() estimates the Fraxtal leg from LOCAL quotes: the local DVN's getFee(dstEid, 5) *
+ * numDVNs and the local executor's getFee(dstEid, ...), each scaled by its multiplier. What the hub actually
+ * pays is a Fraxtal lockbox's quoteSend() to the destination, in FRAX. That cost is mostly fixed USD fees
+ * (about $1 for one DVN, plus the executor's floorMarginUSD on Fraxtal, up to $3), and the local executor
+ * quote is mostly a fixed fee too, so the ratio between them barely moves. The local DVN quote is pure
+ * destination gas: a large DVN multiplier turns every destination gas spike into an overcharge.
  *
- *   multiplier_bps = ceil( execFee_fraxtal(dst) * FRAXUSD * bufferBps
- *                        / (execFee_source(dst) * SRCUSD) )
+ * So the DVN multiplier is kept near zero and the executor multiplier carries the hub's whole cost:
  *
- * where both fees come from Executor.getFee() with the same options quoteHop() uses,
- * and both native USD prices come from each chain's LZ PriceFeed (the same oracle the
- * executors price with).
+ *   dvn_bps      = dvnBps (1; a stored 0 means unset = 1x), or ethereumDvnBps into Ethereum, where
+ *                  the hub's cost does follow gas
+ *   executor_bps = ceil( bufferBps * (hubCostUSD(dst) - dvnPartUSD(dst)) / srcExecFeeUSD(dst) )
  *
- * The DVN multiplier is derived the same way. quoteHop() prices verification as the local
- * hop's DVN().getFee(dstEid, 5, hop, "") * numDVNs(), while the Fraxtal leg pays every DVN
- * in the Fraxtal lockbox's send ULN config for dstEid. Those DVNs price Fraxtal-origin
- * messages independently (one of them charges a ~$1 floor per message), so the local
- * estimate can be off by >100x:
+ * where hubCostUSD is the highest quoteSend() over the five Fraxtal lockboxes (a plain transfer, no extra
+ * options), dvnPartUSD is what the local DVN quote collects at dvn_bps, and both native USD prices come from
+ * each chain's LZ PriceFeed (the same oracle the fees are priced with). The treasury multiplier is left at 1x.
  *
- *   dvn_multiplier_bps = max( dvnBps,
- *                             ceil( dvnFee_fraxtal(dst) * FRAXUSD * dvnBufferBps
- *                                 / (dvnFee_source(dst) * numDVNs * SRCUSD) ) )
- *
- * where dvnFee_fraxtal(dst) is the sum of getFee() over the required and optional DVNs of
- * the most expensive of the five Fraxtal lockboxes. The multiplier never drops below
- * dvnBps: over-collecting only leaves extra fees on the remote hop, while under-collecting
- * is paid from the Fraxtal hop's float. The treasury multiplier is left at 1x (10_000).
+ * These are values for one moment. Into Ethereum and Linea the ratio moves with gas, so a fit over a few
+ * weeks of history (e.g. covering 90% of hours) is steadier than a single run.
  *
  * Every source also gets a row for its own eid. A send tagged with a hub action
  * (HopActions.MINT_REDEEM) to the source chain itself goes to Fraxtal and back, and the
@@ -43,21 +34,18 @@
  * destination, falling back to quoteHop()'s default, so it matches what quoteHop() asks for.
  *
  * Everything is read on-chain at runtime, so re-running refreshes the values.
- * Re-run whenever LZ pricing or the FRAX price moves materially (or on a schedule).
  *
  * Usage:
  *   npx tsx FeeMultipliers/generateFeeMultipliers.ts [options]
- *     --buffer-bps <n>      safety margin on the executor multiplier (default 10000 = exact,
- *                           e.g. 11000 = +10% to protect the float between refreshes)
- *     --dvn-buffer-bps <n>  safety margin on the derived dvn multiplier (default 12500 = +25%:
- *                           the Fraxtal floor is additive, so a drop in the local DVN quote
- *                           between refreshes raises the shortfall)
- *     --dvn-bps <n>         minimum dvn multiplier for every route (default 10000)
- *     --treasury-bps <n>    treasury multiplier for all routes (default 10000)
- *     --lzreceive-gas <n>   lzReceive gas used in the getFee options (default 300000,
- *                           matching quoteHop()'s default executor options)
- *     --chains <a,b,c>      only generate for these source chains (default: all)
- *     --out <dir>           output directory (default out/feeMultipliers)
+ *     --buffer-bps <n>        margin on the executor multiplier (default 11000 = +10%: LZ's token prices
+ *                             drift about 10% from market, and the hub's cost moves between refreshes)
+ *     --dvn-bps <n>           dvn multiplier for every route but Ethereum (default 1)
+ *     --ethereum-dvn-bps <n>  dvn multiplier into Ethereum (default 5000)
+ *     --treasury-bps <n>      treasury multiplier for all routes (default 10000)
+ *     --lzreceive-gas <n>     lzReceive gas in the default executor options (default 300000,
+ *                             matching quoteHop()'s default executor options)
+ *     --chains <a,b,c>        only generate for these source chains (default: all)
+ *     --out <dir>             output directory (default out/feeMultipliers)
  *
  *   RPC override per chain: RPC_ETHEREUM=..., RPC_HYPEREVM=..., etc.
  *
@@ -83,14 +71,13 @@ const DEFAULT_LZRECEIVE_GAS = 300_000n; // 0x493E0, mirrors hex"0100110100000000
 /// quoteHop() quotes with calldataSize = 360 + data.length; plain transfers have no data.
 const CALLDATA_SIZE = 360n;
 
-/// Hop sender addresses passed to Executor.getFee (executors may price-discriminate by sender)
+/// RemoteHop address, the sender passed to Executor.getFee (executors may price-discriminate by sender)
 const REMOTE_HOP_SENDER = "0x0000006D38568b00B457580b734e0076C62de659";
-const FRAXTAL_HOP_SENDER = "0x00000000e18aFc20Afe54d4B2C8688bB60c06B36";
 
 const FRAXTAL_EID = 30_255;
+const ETHEREUM_EID = 30_101;
 
-/// Fraxtal EndpointV2 and the five lockboxes FraxtalHopV2 sends through
-const FRAXTAL_ENDPOINT = "0x1a44076050125825900e736C501f859c50fE728c";
+/// The five lockboxes FraxtalHopV2 sends through
 const FRAXTAL_LOCKBOXES = [
   "0xd86fBBd0c8715d2C1f40e451e5C3514e65E7576A", // WFRAX
   "0x96A394058E2b84A89bac9667B19661Ed003cF5D4", // frxUSD
@@ -329,8 +316,7 @@ const SEL_GET_FEE = "0x709eb664"; // getFee(uint32,address,uint256,bytes)
 const SEL_PRICE_FEED = "0x741bef1a"; // priceFeed()
 const SEL_NATIVE_PRICE = "0x92807f58"; // nativeTokenPriceUSD() -> uint128, 1e20 precision
 const SEL_SET_BATCH = "0x4e5b8a9d"; // setFeeMultipliersBatch(uint32[],(uint64,uint64,uint64)[])
-const SEL_GET_SEND_LIBRARY = "0xb96a277f"; // getSendLibrary(address,uint32)
-const SEL_GET_ULN_CONFIG = "0x43ea4fa9"; // getUlnConfig(address,uint32)
+const SEL_QUOTE_SEND = "0x3b6f743b"; // quoteSend((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),bool)
 const SEL_DVN_GET_FEE = "0x30bb3aac"; // getFee(uint32,uint64,address,bytes)
 const SEL_HOP_DVN = "0x104db380"; // DVN()
 const SEL_HOP_NUM_DVNS = "0xb218b198"; // numDVNs()
@@ -340,28 +326,25 @@ const word = (v: bigint | number): string => BigInt(v).toString(16).padStart(64,
 const addrWord = (a: string): string => a.toLowerCase().replace(/^0x/, "").padStart(64, "0");
 const wordAddr = (w: string): string => "0x" + w.slice(-40);
 
-function encodeAddrEid(selector: string, addr: string, eid: number): string {
-  return selector + addrWord(addr) + word(eid);
-}
-
 /// DVN.getFee(dstEid, confirmations, sender, "") - the empty options both quoteHop() and the ULN pass
 function encodeDvnGetFee(dstEid: number, confirmations: bigint, sender: string): string {
   return SEL_DVN_GET_FEE + word(dstEid) + word(confirmations) + addrWord(sender) + word(0x80) + word(0);
 }
 
-/// Decode getUlnConfig() => (uint64 confirmations, uint8, uint8, uint8, address[] required, address[] optional)
-function decodeUlnConfig(ret: string): { confirmations: bigint; dvns: string[] } {
-  const hex = ret.replace(/^0x/, "");
-  const at = (byteOffset: number) => hex.slice(byteOffset * 2, byteOffset * 2 + 64);
-  const tuple = Number(BigInt("0x" + at(0)));
-  const confirmations = BigInt("0x" + at(tuple));
-  const readArray = (headSlot: number): string[] => {
-    const start = tuple + Number(BigInt("0x" + at(tuple + headSlot * 32)));
-    const len = Number(BigInt("0x" + at(start)));
-    return Array.from({ length: len }, (_, i) => wordAddr(at(start + 32 + i * 32)));
-  };
-  // The ULN charges every optional DVN too, so both lists count toward the fee.
-  return { confirmations, dvns: [...readArray(4), ...readArray(5)] };
+/// OFT.quoteSend() for a plain transfer: no extra options, no compose message (what a hop to dstEid costs the hub)
+function encodeQuoteSend(dstEid: number): string {
+  const sendParam =
+    word(dstEid) +
+    addrWord("0x" + "de".repeat(20)) +
+    word(10n ** 18n) +
+    word(0) +
+    word(0xe0) +
+    word(0x100) +
+    word(0x120) +
+    word(0) +
+    word(0) +
+    word(0);
+  return SEL_QUOTE_SEND + word(0x40) + word(0) + sendParam;
 }
 
 function encodeGetFee(dstEid: number, sender: string, calldataSize: bigint, options: string): string {
@@ -477,17 +460,6 @@ async function rpcBatch(chain: ChainConfig, calls: { to: string; data: string }[
   throw new Error(`${chain.name}: no RPC answered all ${calls.length} calls (tried ${rpcs.join(", ")})`);
 }
 
-/** rpcBatch in chunks, for call sets larger than an RPC accepts in one batch */
-async function rpcBatchChunked(
-  chain: ChainConfig,
-  calls: { to: string; data: string }[],
-  size = 100,
-): Promise<(string | null)[]> {
-  const out: (string | null)[] = [];
-  for (let i = 0; i < calls.length; i += size) out.push(...(await rpcBatch(chain, calls.slice(i, i + size))));
-  return out;
-}
-
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -501,9 +473,9 @@ function arg(name: string, dflt: string): string {
 }
 
 async function main() {
-  const bufferBps = BigInt(arg("buffer-bps", "10000"));
-  const dvnBufferBps = BigInt(arg("dvn-buffer-bps", "12500"));
-  const dvnBps = BigInt(arg("dvn-bps", "10000"));
+  const bufferBps = BigInt(arg("buffer-bps", "11000"));
+  const dvnBps = BigInt(arg("dvn-bps", "1"));
+  const ethereumDvnBps = BigInt(arg("ethereum-dvn-bps", "5000"));
   const treasuryBps = BigInt(arg("treasury-bps", "10000"));
   const lzReceiveGas = BigInt(arg("lzreceive-gas", DEFAULT_LZRECEIVE_GAS.toString()));
   const outDir = arg("out", "out/feeMultipliers");
@@ -521,16 +493,9 @@ async function main() {
   // the source itself, which a hub-action round trip prices with quoteHop(localEid)
   const allDsts = CHAINS.filter((c) => c.eid !== FRAXTAL_EID);
 
-  // 1) Fraxtal side: executor fee (in FRAX wei) for every destination + FRAX USD price
-  const fraxCalls = [
-    { to: fraxtal.executor, data: SEL_PRICE_FEED },
-    ...allDsts.map((d) => ({
-      to: fraxtal.executor,
-      data: encodeGetFee(d.eid, FRAXTAL_HOP_SENDER, CALLDATA_SIZE, d.executorOptions ?? options),
-    })),
-  ];
-  const fraxRes = await rpcBatch(fraxtal, fraxCalls);
-  const fraxFeedWord = fraxRes[0];
+  // 1) Fraxtal side: FRAX USD price + the hub's cost to each destination (in FRAX wei), the highest
+  //    quoteSend() over the five lockboxes. A lockbox that cannot quote a destination is left out.
+  const [fraxFeedWord] = await rpcBatch(fraxtal, [{ to: fraxtal.executor, data: SEL_PRICE_FEED }]);
   if (!fraxFeedWord)
     throw new Error(
       `Fraxtal: priceFeed() returned nothing from executor ${fraxtal.executor} - check the executor address`,
@@ -541,52 +506,30 @@ async function main() {
     throw new Error(`Fraxtal: nativeTokenPriceUSD() returned nothing from price feed ${fraxPriceFeed}`);
   const fraxUsd = BigInt(fraxPriceRes); // 1e20 precision
   if (fraxUsd === 0n) throw new Error(`Fraxtal: price feed ${fraxPriceFeed} reports FRAX at $0`);
-  const fraxFee = new Map<number, bigint>(); // eid -> fee in FRAX wei
-  allDsts.forEach((d, i) => {
-    const r = fraxRes[i + 1];
-    if (r) fraxFee.set(d.eid, BigInt(r));
-  });
-  console.log(`Fraxtal: FRAX = $${Number(fraxUsd) / 1e20}, ${fraxFee.size}/${allDsts.length} destination fees quoted`);
-
-  // 1b) Fraxtal side: DVN fee (in FRAX wei) for every destination - the sum over the DVNs in
-  //     each lockbox's send ULN config, keeping the most expensive lockbox.
   const pairs = allDsts.flatMap((d) => FRAXTAL_LOCKBOXES.map((oft) => ({ d, oft })));
-  const libRes = await rpcBatchChunked(
-    fraxtal,
-    pairs.map((p) => ({ to: FRAXTAL_ENDPOINT, data: encodeAddrEid(SEL_GET_SEND_LIBRARY, p.oft, p.d.eid) })),
-  );
-  const cfgRes = await rpcBatchChunked(
-    fraxtal,
-    pairs.map((p, i) => ({
-      to: libRes[i] ? wordAddr(libRes[i]!) : FRAXTAL_ENDPOINT,
-      data: encodeAddrEid(SEL_GET_ULN_CONFIG, p.oft, p.d.eid),
-    })),
-  );
-  const dvnCalls: { pair: number; to: string; data: string }[] = [];
+  const hubRes: (string | null)[] = [];
+  for (let i = 0; i < pairs.length; i += 25)
+    hubRes.push(
+      ...(await rpcBatch(
+        fraxtal,
+        pairs.slice(i, i + 25).map((p) => ({ to: p.oft, data: encodeQuoteSend(p.d.eid) })),
+      )),
+    );
+  const hubFee = new Map<number, bigint>(); // eid -> FRAX wei
   pairs.forEach((p, i) => {
-    if (!libRes[i] || !cfgRes[i]) return;
-    const { confirmations, dvns } = decodeUlnConfig(cfgRes[i]!);
-    for (const dvn of dvns) dvnCalls.push({ pair: i, to: dvn, data: encodeDvnGetFee(p.d.eid, confirmations, p.oft) });
+    const r = hubRes[i];
+    if (!r) return;
+    const fee = BigInt("0x" + r.replace(/^0x/, "").slice(0, 64));
+    if (fee > (hubFee.get(p.d.eid) ?? -1n)) hubFee.set(p.d.eid, fee);
   });
-  const dvnRes = await rpcBatchChunked(fraxtal, dvnCalls);
-  const pairFee: (bigint | null)[] = pairs.map((_, i) => (libRes[i] && cfgRes[i] ? 0n : null));
-  dvnCalls.forEach((c, j) => {
-    const r = dvnRes[j];
-    // A DVN that cannot quote would make the real send revert; drop the whole lockbox.
-    pairFee[c.pair] = r && pairFee[c.pair] !== null ? pairFee[c.pair]! + BigInt(r) : null;
-  });
-  const fraxDvnFee = new Map<number, bigint>(); // eid -> max DVN fee in FRAX wei across lockboxes
-  pairs.forEach((p, i) => {
-    const fee = pairFee[i];
-    if (fee === null) return;
-    if (fee > (fraxDvnFee.get(p.d.eid) ?? -1n)) fraxDvnFee.set(p.d.eid, fee);
-  });
-  console.log(`Fraxtal: ${fraxDvnFee.size}/${allDsts.length} destination DVN fees quoted`);
+  console.log(
+    `Fraxtal: FRAX = $${Number(fraxUsd) / 1e20}, hub cost quoted for ${hubFee.size}/${allDsts.length} destinations`,
+  );
 
   // 2) Each source chain: local executor fee for every destination + native USD price
   const summary: string[] = [
-    "source,dstEid,dst,srcExecFeeNative,srcExecFeeUSD,fraxtalExecFeeFRAX,fraxtalExecFeeUSD,executorMultiplierBps,multiplierX," +
-      "srcDvnFeeUSD,fraxtalDvnFeeFRAX,fraxtalDvnFeeUSD,dvnMultiplierBps,dvnMultiplierX",
+    "source,dstEid,dst,srcExecFeeNative,srcExecFeeUSD,srcDvnFeeUSD,hubCostFRAX,hubCostUSD,dvnMultiplierBps," +
+      "executorMultiplierBps,executorMultiplierX,chargeUSD",
   ];
   await fs.mkdir(outDir, { recursive: true });
 
@@ -639,13 +582,12 @@ async function main() {
       for (let i = 0; i < dsts.length; i++) {
         const d = dsts[i];
         const srcFeeRes = res[i + 1];
-        const fFee = fraxFee.get(d.eid);
-        if (!srcFeeRes || fFee === undefined) {
-          const side = !srcFeeRes ? `${src.name}'s` : "Fraxtal's";
-          console.warn(
-            `  SKIP ${src.name} -> ${d.name} (eid ${d.eid}): ${side} executor getFee() reverted - ` +
-              `pathway unsupported by the default executor, quoteHop() would revert there too`,
-          );
+        const hub = hubFee.get(d.eid);
+        if (!srcFeeRes || hub === undefined) {
+          const why = !srcFeeRes
+            ? `${src.name}'s executor getFee() reverted - pathway unsupported by the default executor, quoteHop() would revert there too`
+            : "no Fraxtal lockbox could quote it";
+          console.warn(`  SKIP ${src.name} -> ${d.name} (eid ${d.eid}): ${why}`);
           continue;
         }
         const sFee = BigInt(srcFeeRes);
@@ -655,35 +597,18 @@ async function main() {
           );
           continue;
         }
-        // multiplier = ceil(fraxtalFeeUSD * buffer / srcFeeUSD), in bps.
-        // 10^nativeDecimals/1e18 rescales sources whose executor quotes in non-18-decimal native units.
-        const dec = BigInt(src.nativeDecimals ?? 18);
-        const num = fFee * fraxUsd * bufferBps * 10n ** dec;
-        const den = sFee * srcUsd * 10n ** 18n;
-        let m = (num + den - 1n) / den;
-        if (m < 1n) m = 1n; // 0 means "unset = 1x" in the contract, never emit it
-
-        // dvn multiplier = max(dvnBps, ceil(fraxtalDvnFeeUSD * dvnBuffer / (srcDvnFee * numDVNs * SRCUSD)))
-        const fDvn = fraxDvnFee.get(d.eid);
+        // Prices are 1e20-scaled USD per native token; 10^nativeDecimals/1e18 rescales sources whose
+        // fees are in non-18-decimal native units. Work in USD * 1e20 * 1e18 * 10^dec to stay in integers.
+        const dec = 10n ** BigInt(src.nativeDecimals ?? 18);
+        const dm = d.eid === ETHEREUM_EID ? ethereumDvnBps : dvnBps;
         const sDvn = srcDvnRes[i] ? BigInt(srcDvnRes[i]!) * numDvns : 0n;
-        let dm = dvnBps;
-        if (fDvn === undefined) {
-          console.warn(
-            `  WARN ${src.name} -> ${d.name} (eid ${d.eid}): Fraxtal DVN fee unknown, dvn left at ${dvnBps}`,
-          );
-        } else if (sDvn === 0n) {
-          if (fDvn > 0n)
-            console.warn(
-              `  WARN ${src.name} -> ${d.name} (eid ${d.eid}): local DVN quoted zero, ` +
-                `no multiplier can recover the Fraxtal DVN fee of ${(Number(fDvn) / 1e18).toFixed(4)} FRAX`,
-            );
-        } else {
-          const dNum = fDvn * fraxUsd * dvnBufferBps * 10n ** dec;
-          const dDen = sDvn * srcUsd * 10n ** 18n;
-          const derived = (dNum + dDen - 1n) / dDen;
-          if (derived > dm) dm = derived;
-        }
-        if (dm < 1n) dm = 1n;
+        const hubUsd = hub * fraxUsd * dec; // FRAX wei * $/FRAX, rescaled
+        const dvnPartUsd = (sDvn * dm * srcUsd * 10n ** 18n) / BPS;
+        const execUsd = sFee * srcUsd * 10n ** 18n;
+        const rest = hubUsd > dvnPartUsd ? hubUsd - dvnPartUsd : 0n;
+        let m = (rest * bufferBps + execUsd - 1n) / execUsd;
+        if (m < 1n) m = 1n; // 0 means "unset = 1x" in the contract, never emit it
+        const toUsd = (v: bigint) => Number(v) / 1e20 / 1e18 / Number(dec);
         eids.push(d.eid);
         mults.push({ dvn: dm, executor: m, treasury: treasuryBps });
         summary.push(
@@ -691,17 +616,15 @@ async function main() {
             src.name,
             d.eid,
             d.name,
-            (Number(sFee) / 10 ** (src.nativeDecimals ?? 18)).toExponential(4),
-            ((Number(sFee) / 10 ** (src.nativeDecimals ?? 18)) * (Number(srcUsd) / 1e20)).toFixed(6),
-            (Number(fFee) / 1e18).toFixed(6),
-            ((Number(fFee) / 1e18) * (Number(fraxUsd) / 1e20)).toFixed(6),
+            (Number(sFee) / Number(dec)).toExponential(4),
+            toUsd(execUsd).toFixed(6),
+            toUsd(sDvn * srcUsd * 10n ** 18n).toFixed(6),
+            (Number(hub) / 1e18).toFixed(6),
+            toUsd(hubUsd).toFixed(6),
+            dm.toString(),
             m.toString(),
             (Number(m) / 10_000).toFixed(2),
-            ((Number(sDvn) / 10 ** (src.nativeDecimals ?? 18)) * (Number(srcUsd) / 1e20)).toFixed(6),
-            fDvn === undefined ? "" : (Number(fDvn) / 1e18).toFixed(6),
-            fDvn === undefined ? "" : ((Number(fDvn) / 1e18) * (Number(fraxUsd) / 1e20)).toFixed(6),
-            dm.toString(),
-            (Number(dm) / 10_000).toFixed(2),
+            toUsd(dvnPartUsd + (execUsd * m) / BPS).toFixed(6),
           ].join(","),
         );
       }
@@ -718,8 +641,8 @@ async function main() {
         generatedAt: new Date().toISOString(),
         params: {
           bufferBps: bufferBps.toString(),
-          dvnBufferBps: dvnBufferBps.toString(),
           dvnBps: dvnBps.toString(),
+          ethereumDvnBps: ethereumDvnBps.toString(),
           treasuryBps: treasuryBps.toString(),
           lzReceiveGas: lzReceiveGas.toString(),
         },
