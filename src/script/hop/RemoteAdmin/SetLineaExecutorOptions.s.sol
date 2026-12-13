@@ -30,4 +30,9 @@ contract SetLineaExecutorOptions is SetExecutorOptionsBase {
     function _sourceEid() internal pure override returns (uint32) {
         return LINEA_EID;
     }
+
+    /// @dev Linea's own RemoteHop quotes the return leg of a same-chain round trip with these options too.
+    function _includeSourceChain() internal pure override returns (bool) {
+        return true;
+    }
 }
