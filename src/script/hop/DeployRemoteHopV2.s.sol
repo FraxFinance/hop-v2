@@ -180,6 +180,8 @@ abstract contract DeployRemoteHopV2 is Script, HopConstants {
         hop.setExecutorOptions(30_168, hex"0100210100000000000000000000000000030D40000000000000000000000000002DC6C0");
         hop.setExecutorOptions(30_410, abi.encodePacked(uint8(1), uint16(17), uint8(1), uint128(2_500_000)));
         hop.setExecutorOptions(30_380, abi.encodePacked(uint8(1), uint16(17), uint8(1), uint128(1_000_000)));
+        // Quote-only: Linea's fee multipliers assume 30k lzReceive gas (see SetLineaExecutorOptions)
+        hop.setExecutorOptions(30_183, abi.encodePacked(uint8(1), uint16(17), uint8(1), uint128(30_000)));
 
         (bool success, ) = remoteHop.call(feeMultipliersCalldata);
         require(success, "Unable to set fee multipliers");

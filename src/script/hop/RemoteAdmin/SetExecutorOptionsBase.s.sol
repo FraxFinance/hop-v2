@@ -10,7 +10,7 @@ import { HopConstants, HopV2Target, RemoteAdminRoute } from "src/script/hop/HopC
 /// Child contracts only need to implement `_remoteCall()`, `_txLabel()`, `_outputDir()` and `_sourceEid()`.
 ///
 /// Builds one Fraxtal msig batch per RemoteAdmin route in HopConstants, skipping the chain whose
-/// executor options are being set (a chain never hops to itself). Each batch is simulated as the
+/// executor options are being set unless `_includeSourceChain()` says otherwise. Each batch is simulated as the
 /// msig against the Fraxtal fork before it is written.
 ///
 /// Optional env vars:
@@ -37,6 +37,12 @@ abstract contract SetExecutorOptionsBase is Script, HopConstants, SafeTxHelper {
     /// @notice The EID whose executor options are set, also used in the filename (e.g. 30380 for Somnia)
     function _sourceEid() internal view virtual returns (uint32);
 
+    /// @notice Whether the chain whose executor options are set also gets a batch. A hub action sent to the
+    ///         source chain itself goes through Fraxtal and back, and quoteHop(localEid) prices that return leg.
+    function _includeSourceChain() internal view virtual returns (bool) {
+        return false;
+    }
+
     function run() external {
         bytes memory remoteCall = _remoteCall();
         uint256[] memory chainIds = vm.envOr("CHAIN_IDS", ",", new uint256[](0));
@@ -47,7 +53,9 @@ abstract contract SetExecutorOptionsBase is Script, HopConstants, SafeTxHelper {
         uint256 maxFee;
         for (uint256 i = 0; i < routes.length; i++) {
             RemoteAdminRoute memory route = routes[i];
-            if (route.eid == _sourceEid() || !_isSelected(route.chainId, chainIds)) continue;
+            if ((route.eid == _sourceEid() && !_includeSourceChain()) || !_isSelected(route.chainId, chainIds)) {
+                continue;
+            }
 
             uint256 fee = _processRoute(route, remoteCall);
             if (fee > maxFee) maxFee = fee;
